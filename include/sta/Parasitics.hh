@@ -26,6 +26,7 @@
 
 #include <complex>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 #include "LibertyClass.hh"
@@ -44,8 +45,8 @@ using ComplexFloatSeq = std::vector<ComplexFloat>;
 using ParasiticNodeSeq = std::vector<ParasiticNode*>;
 using ParasiticResistorSeq = std::vector<ParasiticResistor*>;
 using ParasiticCapacitorSeq = std::vector<ParasiticCapacitor*>;
-using ParasiticNodeResistorMap = std::map<ParasiticNode *, ParasiticResistorSeq>;
-using ParasiticNodeCapacitorMap = std::map<ParasiticNode *, ParasiticCapacitorSeq>;
+using ParasiticNodeResistorMap = std::unordered_map<ParasiticNode *, ParasiticResistorSeq>;
+using ParasiticNodeCapacitorMap = std::unordered_map<ParasiticNode *, ParasiticCapacitorSeq>;
 
 // Parasitics API.
 class Parasitics : public StaState
@@ -239,6 +240,14 @@ public:
                               const RiseFall *rf,
                               const Scene *scene,
                               const MinMax *min_max);
+  void reduceToPiElmore(const Parasitic *parasitic,
+                        const Pin *drvr_pin,
+                        const Scene *scene,
+                        const MinMax *min_max);
+  void reduceToPiElmore(const Parasitic *parasitic,
+                        const Pin *drvr_pin,
+                        const Scene *scene,
+                        const MinMaxAll *min_max);
   // Reduce parasitic network to pi and 2nd order pole/residue models
   // for drvr_pin.
   Parasitic *reduceToPiPoleResidue2(const Parasitic *parasitic,

@@ -340,6 +340,13 @@ void
 GraphDelayCalc::findDelays(Level level)
 {
   if (arc_delay_calc_) {
+    if (delays_seeded_ && invalid_delays_.empty() && iter_->empty()
+        && invalid_check_edges_.empty() && invalid_latch_edges_.empty()
+        && debug_->statsLevel() == 0 && !debug_->check("delay_calc", 1)) {
+      delays_exist_ = true;
+      incremental_ = true;
+      return;
+    }
     Stats stats(debug_, report_);
     int dcalc_count = 0;
     debugPrint(debug_, "delay_calc", 1, "find delays to level {}", level);
@@ -829,17 +836,25 @@ GraphDelayCalc::hasMultiDrvrs(Vertex *drvr_vertex)
 {
   Vertex *load_vertex = firstLoad(drvr_vertex);
   if (load_vertex) {
+    Vertex *first_drvr = nullptr;
     int drvr_count = 0;
     VertexInEdgeIterator edge_iter(load_vertex, graph_);
     while (edge_iter.hasNext()) {
       Edge *edge = edge_iter.next();
       if (edge->isWire()) {
         Vertex *drvr = edge->from(graph_);
-        if (isLeafDriver(drvr->pin(), network_))
-          drvr_count++;
+        if (first_drvr == nullptr) {
+          first_drvr = drvr;
+        }
+        else {
+          if (drvr_count == 0 && isLeafDriver(first_drvr->pin(), network_))
+            drvr_count = 1;
+          if (isLeafDriver(drvr->pin(), network_))
+            drvr_count++;
+          if (drvr_count > 1)
+            return true;
+        }
       }
-      if (drvr_count > 1)
-        return true;
     }
     return false;
   }
@@ -943,13 +958,25 @@ GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
   initWireDelays(drvr_vertex);
   bool delay_changed = false;
   std::array<bool, RiseFall::index_count> delay_exists = {false, false};
+  const size_t cache_size =
+      scenes_.size() * MinMax::index_count * RiseFall::index_count;
+  DrvrParasiticEntry stack_cache[16];
+  std::vector<DrvrParasiticEntry> heap_cache;
+  DrvrParasiticEntry *para_cache = nullptr;
+  if (cache_size <= 16) {
+    para_cache = stack_cache;
+  }
+  else {
+    heap_cache.resize(cache_size);
+    para_cache = heap_cache.data();
+  }
   VertexInEdgeIterator edge_iter(drvr_vertex, graph_);
   while (edge_iter.hasNext()) {
     Edge *edge = edge_iter.next();
     if (!edge->role()->isLatchDtoQ())
       delay_changed |= findDriverEdgeDelays(drvr_vertex, multi_drvr, edge,
                                             arc_delay_calc, load_pin_index_map,
-                                            delay_exists);
+                                            delay_exists, para_cache);
   }
   for (const RiseFall *rf : RiseFall::range()) {
     if (!delay_exists[rf->index()])
@@ -1000,7 +1027,8 @@ GraphDelayCalc::findDriverEdgeDelays(Vertex *drvr_vertex,
                                      ArcDelayCalc *arc_delay_calc,
                                      LoadPinIndexMap &load_pin_index_map,
                                      // Return value.
-                                     std::array<bool, RiseFall::index_count> &delay_exists)
+                                     std::array<bool, RiseFall::index_count> &delay_exists,
+                                     DrvrParasiticEntry *para_cache)
 {
   Vertex *from_vertex = edge->from(graph_);
   const TimingArcSet *arc_set = edge->timingArcSet();
@@ -1011,13 +1039,13 @@ GraphDelayCalc::findDriverEdgeDelays(Vertex *drvr_vertex,
     if (search_pred_->searchFrom(from_vertex, mode)
         && search_pred_->searchThru(edge, mode)) {
       for (const MinMax *min_max : MinMax::range()) {
-    for (const TimingArc *arc : arc_set->arcs()) {
-      delay_changed |= findDriverArcDelays(drvr_vertex, multi_drvr, edge, arc,
+        for (const TimingArc *arc : arc_set->arcs()) {
+          delay_changed |= findDriverArcDelays(drvr_vertex, multi_drvr, edge, arc,
                                                scene, min_max, arc_delay_calc,
-                                           load_pin_index_map);
-      delay_exists[arc->toEdge()->asRiseFall()->index()] = true;
-    }
-  }
+                                               load_pin_index_map, para_cache);
+          delay_exists[arc->toEdge()->asRiseFall()->index()] = true;
+        }
+      }
     }
   }
   if (delay_changed && observer_) {
@@ -1050,7 +1078,8 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
                                     const Scene *scene,
                                     const MinMax *min_max,
                                     ArcDelayCalc *arc_delay_calc,
-                                    LoadPinIndexMap &load_pin_index_map)
+                                    LoadPinIndexMap &load_pin_index_map,
+                                    DrvrParasiticEntry *para_cache)
 {
   bool delay_changed = false;
   const RiseFall *from_rf = arc->fromEdge()->asRiseFall();
@@ -1059,8 +1088,23 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
     const Pin *drvr_pin = drvr_vertex->pin();
     const Parasitic *parasitic;
     float load_cap;
-    parasiticLoad(drvr_pin, drvr_rf, scene, min_max, multi_drvr, arc_delay_calc,
-                  load_cap, parasitic);
+    if (para_cache) {
+      DrvrParasiticEntry &entry =
+          para_cache[(scene->index() * MinMax::index_count + min_max->index())
+                         * RiseFall::index_count
+                     + drvr_rf->index()];
+      if (!entry.valid) {
+        parasiticLoad(drvr_pin, drvr_rf, scene, min_max, multi_drvr,
+                      arc_delay_calc, entry.load_cap, entry.parasitic);
+        entry.valid = true;
+      }
+      load_cap = entry.load_cap;
+      parasitic = entry.parasitic;
+    }
+    else {
+      parasiticLoad(drvr_pin, drvr_rf, scene, min_max, multi_drvr,
+                    arc_delay_calc, load_cap, parasitic);
+    }
 
     if (multi_drvr
         && multi_drvr->parallelGates(network_)) {

@@ -44,6 +44,26 @@ reduceToPiElmore(const Parasitic *parasitic_network,
                  const MinMax *min_max,
                  StaState *sta);
 
+// Reduce parasitic network to pi elmore model for drvr_pin across rise/fall
+// (reusing node resistor/capacitor maps).
+void
+reduceToPiElmoreBatch(const Parasitic *parasitic_network,
+                      const Pin *drvr_pin,
+                      float coupling_cap_factor,
+                      const Scene *scene,
+                      const MinMax *min_max,
+                      StaState *sta);
+
+// Reduce parasitic network to pi elmore model for drvr_pin across rise/fall
+// and min_max range (reusing node resistor/capacitor maps).
+void
+reduceToPiElmoreBatch(const Parasitic *parasitic_network,
+                      const Pin *drvr_pin,
+                      float coupling_cap_factor,
+                      const Scene *scene,
+                      const MinMaxAll *min_max,
+                      StaState *sta);
+
 // Reduce parasitic network to pi and 2nd order pole/residue models
 // for drvr_pin.
 Parasitic *

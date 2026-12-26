@@ -626,25 +626,33 @@ Sdc::timingDerateInstance(const Pin *pin,
                           const RiseFall *rf,
                           const EarlyLate *early_late) const
 {
-  const Instance *inst = network_->instance(pin);
-  DeratingFactorsCell *factors = findKey(inst_derating_factors_, inst);
-  if (factors) {
-    float factor;
-    bool exists;
-    factors->factor(type, clk_data, rf, early_late, factor, exists);
-    if (exists)
-      return factor;
-  }
+  const bool has_inst_derates = !inst_derating_factors_.empty();
+  const bool has_cell_derates = !cell_derating_factors_.empty();
+  if (has_inst_derates || has_cell_derates) {
+    const Instance *inst = network_->instance(pin);
+    if (has_inst_derates) {
+      DeratingFactorsCell *factors = findKey(inst_derating_factors_, inst);
+      if (factors) {
+        float factor;
+        bool exists;
+        factors->factor(type, clk_data, rf, early_late, factor, exists);
+        if (exists)
+          return factor;
+      }
+    }
 
-  const LibertyCell *cell = network_->libertyCell(inst);
-  if (cell) {
-    DeratingFactorsCell *factors = findKey(cell_derating_factors_, cell);
-    float factor;
-    bool exists;
-    if (factors) {
-      factors->factor(type, clk_data, rf, early_late, factor, exists);
-      if (exists)
-        return factor;
+    if (has_cell_derates) {
+      const LibertyCell *cell = network_->libertyCell(inst);
+      if (cell) {
+        DeratingFactorsCell *factors = findKey(cell_derating_factors_, cell);
+        float factor;
+        bool exists;
+        if (factors) {
+          factors->factor(type, clk_data, rf, early_late, factor, exists);
+          if (exists)
+            return factor;
+        }
+      }
     }
   }
 
@@ -664,14 +672,16 @@ Sdc::timingDerateNet(const Pin *pin,
                      const RiseFall *rf,
                      const EarlyLate *early_late) const
 {
-  const Net *net = network_->net(pin);
-  DeratingFactors *factors = findKey(net_derating_factors_, net);
-  if (factors) {
-    float factor;
-    bool exists;
-    factors->factor(clk_data, rf, early_late, factor, exists);
-    if (exists)
-      return factor;
+  if (!net_derating_factors_.empty()) {
+    const Net *net = network_->net(pin);
+    DeratingFactors *factors = findKey(net_derating_factors_, net);
+    if (factors) {
+      float factor;
+      bool exists;
+      factors->factor(clk_data, rf, early_late, factor, exists);
+      if (exists)
+        return factor;
+    }
   }
 
   if (derating_factors_) {
@@ -3700,8 +3710,10 @@ Sdc::isConstrainedEnd(const Pin *pin) const
   // does not have a set_output_delay.
   return (network_->isTopLevelPort(pin)
           && network_->direction(pin)->isAnyOutput())
-    || output_delay_leaf_pin_map_.contains(pin)
-    || data_checks_to_map_.contains(pin);
+    || (!output_delay_leaf_pin_map_.empty()
+        && output_delay_leaf_pin_map_.contains(pin))
+    || (!data_checks_to_map_.empty()
+        && data_checks_to_map_.contains(pin));
 }
 
 void
@@ -3975,18 +3987,6 @@ Sdc::pathDelayFrom(const Pin *pin)
   return false;
 }
 
-bool
-Sdc::isPathDelayInternalFrom(const Pin *pin) const
-{
-  return path_delay_internal_from_.contains(pin);
-}
-
-bool
-Sdc::isPathDelayInternalFromBreak(const Pin *pin) const
-{
-  return path_delay_internal_from_break_.contains(pin);
-}
-
 const PinSet &
 Sdc::pathDelayInternalFrom() const
 {
@@ -4057,18 +4057,6 @@ Sdc::pathDelayTo(const Pin *pin)
     }
   }
   return false;
-}
-
-bool
-Sdc::isPathDelayInternalTo(const Pin *pin) const
-{
-  return path_delay_internal_to_.contains(pin);
-}
-
-bool
-Sdc::isPathDelayInternalToBreak(const Pin *pin) const
-{
-  return path_delay_internal_to_break_.contains(pin);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -5392,9 +5380,11 @@ Sdc::exceptionThruStates(const Pin *from_pin,
                          const MinMax *min_max,
                          ExceptionStateSet *&states)
 {
-  const ExceptionPathSet *exceptions =
-    findKeyValuePtr(first_thru_pin_exceptions_, to_pin);
-  exceptionThruStates(exceptions, to_rf, min_max, states);
+  if (!first_thru_pin_exceptions_.empty()) {
+    const ExceptionPathSet *exceptions =
+      findKeyValuePtr(first_thru_pin_exceptions_, to_pin);
+    exceptionThruStates(exceptions, to_rf, min_max, states);
+  }
 
   if (!first_thru_edge_exceptions_.empty()) {
     EdgePins edge_pins(from_pin, to_pin);

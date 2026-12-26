@@ -241,6 +241,49 @@ DmpAlg::y0dcl(double t,
 }
 
 void
+DmpAlg::yAndDy(double t,
+               double t0,
+               double dt,
+               double cl,
+               double &y_val,
+               double &dydt0,
+               double &dyddt,
+               double &dydcl)
+{
+  double t1 = t - t0;
+  if (t1 <= 0.0) {
+    y_val = 0.0;
+    dydt0 = 0.0;
+    dyddt = 0.0;
+    dydcl = 0.0;
+    return;
+  }
+  double rd_cl = rd_ * cl;
+  double t1_rd_cl = t1 / rd_cl;
+  double e1 = exp2(-t1_rd_cl);
+  double y0_1 = t1 - rd_cl * (1.0 - e1);
+  double y0dt_1 = 1.0 - e1;
+  double y0dcl_1 = rd_ * ((1.0 + t1_rd_cl) * e1 - 1);
+  if (t1 <= dt) {
+    y_val = y0_1 / dt;
+    dydt0 = -y0dt_1 / dt;
+    dyddt = -y0_1 / (dt * dt);
+    dydcl = y0dcl_1 / dt;
+    return;
+  }
+  double t2 = t1 - dt;
+  double t2_rd_cl = t2 / rd_cl;
+  double e2 = exp2(-t2_rd_cl);
+  double y0_2 = t2 - rd_cl * (1.0 - e2);
+  double y0dt_2 = 1.0 - e2;
+  double y0dcl_2 = rd_ * ((1.0 + t2_rd_cl) * e2 - 1);
+  y_val = (y0_1 - y0_2) / dt;
+  dydt0 = -(y0dt_1 - y0dt_2) / dt;
+  dyddt = -(y0_1 + y0_2) / (dt * dt) + y0dt_2 / dt;
+  dydcl = (y0dcl_1 - y0dcl_2) / dt;
+}
+
+void
 DmpAlg::showX()
 {
   for (int i = 0; i < nr_order_; i++)
@@ -288,13 +331,13 @@ DmpAlg::findVoCrossing(double vth,
                        double t_lower,
                        double t_upper)
 {
-  FindRootFunc vo_func = [&](double t, double &y, double &dy) {
+  auto vo_func = [&](double t, double &y, double &dy) {
     auto [vo, dvo_dt] = Vo(t);
     y = vo - vth;
     dy = dvo_dt;
   };
-  auto [t_vth, failed] = findRoot(vo_func, t_lower, t_upper, vth_time_tol_,
-                                  find_root_max_iter_);
+  auto [t_vth, failed] = findRootT(vo_func, t_lower, t_upper, vth_time_tol_,
+                                   find_root_max_iter_);
   if (failed)
     throw DmpError("find Vo crossing failed");
   return t_vth;
@@ -395,13 +438,13 @@ DmpAlg::findVlCrossing(double vth,
                        double t_lower,
                        double t_upper)
 {
-  FindRootFunc vl_func = [&](double t, double &y, double &dy) {
+  auto vl_func = [&](double t, double &y, double &dy) {
     auto [vl, vl_dt] = Vl(t);
     y = vl - vth;
     dy = vl_dt;
   };
-  auto [t_vth, failed] = findRoot(vl_func, t_lower, t_upper, vth_time_tol_,
-                                  find_root_max_iter_);
+  auto [t_vth, failed] = findRootT(vl_func, t_lower, t_upper, vth_time_tol_,
+                                   find_root_max_iter_);
   if (failed)
     throw DmpError("find Vl crossing failed");
   return t_vth;
@@ -589,7 +632,7 @@ DmpPi::gateDelaySlew()
     delay = table_delay;
     // slew = table_slew;
     try {
-      auto [vo_delay, vo_slew] = findDriverDelaySlew();
+      auto [vo_delay, vo_slew] = findDriverDelaySlewPi();
       driver_valid_ = true;
       // Save Vo delay to measure load wire delay waveform.
       vo_delay_ = vo_delay;
@@ -648,9 +691,17 @@ DmpPi::evalDmpEqns()
   double exp_p2_dt = exp2(-p2_ * dt);
   double exp_dt_rd_ceff = exp2(-dt / (rd_ * ceff));
 
-  double y50 = y(t_vth, t0, dt, ceff).first;
+  double y50 = 0.0;
+  yAndDy(t_vth, t0, dt, ceff, y50,
+         fjac_[DmpFunc::y50][DmpParam::t0],
+         fjac_[DmpFunc::y50][DmpParam::dt],
+         fjac_[DmpFunc::y50][DmpParam::ceff]);
   // Match Vl.
-  double y20 = y(t_vl, t0, dt, ceff).first;
+  double y20 = 0.0;
+  yAndDy(t_vl, t0, dt, ceff, y20,
+         fjac_[DmpFunc::y20][DmpParam::t0],
+         fjac_[DmpFunc::y20][DmpParam::dt],
+         fjac_[DmpFunc::y20][DmpParam::ceff]);
   fvec_[DmpFunc::ipi] = ipiIceff(t0, dt, ceff_time, ceff);
   fvec_[DmpFunc::y50] = y50 - vth_;
   fvec_[DmpFunc::y20] = y20 - vl_;
@@ -662,16 +713,8 @@ DmpPi::evalDmpEqns()
            * (dt + dt * exp_dt_rd_ceff - 2 * rd_ * ceff * (1.0 - exp_dt_rd_ceff)))
       / (rd_ * dt * dt * dt);
   fjac_[DmpFunc::ipi][DmpParam::ceff] =
-      (2 * rd_ * ceff - dt - (2 * rd_ * ceff + dt) * exp2(-dt / (rd_ * ceff)))
+      (2 * rd_ * ceff - dt - (2 * rd_ * ceff + dt) * exp_dt_rd_ceff)
       / (dt * dt);
-
-  std::tie(fjac_[DmpFunc::y20][DmpParam::t0],
-           fjac_[DmpFunc::y20][DmpParam::dt],
-           fjac_[DmpFunc::y20][DmpParam::ceff]) = dy(t_vl, t0, dt, ceff);
-
-  std::tie(fjac_[DmpFunc::y50][DmpParam::t0],
-           fjac_[DmpFunc::y50][DmpParam::dt],
-           fjac_[DmpFunc::y50][DmpParam::ceff]) = dy(t_vth, t0, dt, ceff);
 
   if (debug_->check("dmp_ceff", 4)) {
     showX();
@@ -732,6 +775,149 @@ DmpPi::voCrossingUpperBound()
   return t0_ + dt_ + (c1_ + c2_) * (rd_ + rpi_) * 2.0;
 }
 
+std::pair<double, double>
+DmpPi::findDriverDelaySlewPi()
+{
+  const double t0 = t0_;
+  const double dt = dt_;
+  const double p1 = p1_;
+  const double p2 = p2_;
+  const double k0 = k0_;
+  const double k1 = k1_;
+  const double k2 = k2_;
+  const double k3 = k3_;
+  const double k4 = k4_;
+  const double k3_p1 = k3 * p1;
+  const double k4_p2 = k4 * p2;
+
+  auto findCrossing = [&](double vth, double t_lower, double t_upper) -> double {
+    auto vo_func = [&](double t, double &y_out, double &dy_out) {
+      double t1 = t - t0;
+      if (t1 <= 0.0) {
+        y_out = -vth;
+        dy_out = 0.0;
+        return;
+      }
+      double exp_p1 = exp2(-p1 * t1);
+      double exp_p2 = exp2(-p2 * t1);
+      double v0 = k0 * (k1 + k2 * t1 + k3 * exp_p1 + k4 * exp_p2);
+      double dv0 = k0 * (k2 - k3_p1 * exp_p1 - k4_p2 * exp_p2);
+      if (t1 <= dt) {
+        y_out = v0 / dt - vth;
+        dy_out = dv0 / dt;
+        return;
+      }
+      double t2 = t1 - dt;
+      double exp_p1_dt = exp2(-p1 * t2);
+      double exp_p2_dt = exp2(-p2 * t2);
+      double v0_dt = k0 * (k1 + k2 * t2 + k3 * exp_p1_dt + k4 * exp_p2_dt);
+      double dv0_dt = k0 * (k2 - k3_p1 * exp_p1_dt - k4_p2 * exp_p2_dt);
+      y_out = (v0 - v0_dt) / dt - vth;
+      dy_out = (dv0 - dv0_dt) / dt;
+    };
+    auto [t_vth, failed] = findRootT(vo_func, t_lower, t_upper, vth_time_tol_,
+                                     find_root_max_iter_);
+    if (failed)
+      throw DmpError("find Vo crossing failed");
+    return t_vth;
+  };
+
+  double t_upper = voCrossingUpperBound();
+  double delay = findCrossing(vth_, t0, t_upper);
+  double tl = findCrossing(vl_, t0, delay);
+  double th = findCrossing(vh_, delay, t_upper);
+  double slew = (th - tl) / slew_derate_;
+  return {delay, slew};
+}
+
+std::pair<double, double>
+DmpPi::loadDelaySlew(const Pin *,
+                     double elmore)
+{
+  if (!driver_valid_
+      || elmore == 0.0
+      // Elmore delay is small compared to driver slew.
+      || elmore < drvr_slew_ * 1e-3) {
+    return {elmore, drvr_slew_};
+  }
+  try {
+    elmore_ = elmore;
+    p3_ = 1.0 / elmore;
+    if (debug_->check("dmp_ceff", 4))
+      showVl();
+    const double t0 = t0_;
+    const double dt = dt_;
+    const double p1 = p1_;
+    const double p2 = p2_;
+    const double p3 = p3_;
+    const double D1 = k0_ * (k1_ - k2_ / p3);
+    const double D3 = -p3 * k0_ * k3_ / (p1 - p3);
+    const double D4 = -p3 * k0_ * k4_ / (p2 - p3);
+    const double D5 =
+        k0_ * (k2_ / p3 - k1_ + p3 * k3_ / (p1 - p3) + p3 * k4_ / (p2 - p3));
+    const double D3_p1 = D3 * p1;
+    const double D4_p2 = D4 * p2;
+    const double D5_p3 = D5 * p3;
+
+    auto findCrossing = [&](double vth, double t_lower, double t_upper) -> double {
+      auto vl_func = [&](double t, double &y_out, double &dy_out) {
+        double t1 = t - t0;
+        if (t1 <= 0.0) {
+          y_out = -vth;
+          dy_out = 0.0;
+          return;
+        }
+        double exp_p1 = exp2(-p1 * t1);
+        double exp_p2 = exp2(-p2 * t1);
+        double exp_p3 = exp2(-p3 * t1);
+        double vl0 = D1 + t1 + D3 * exp_p1 + D4 * exp_p2 + D5 * exp_p3;
+        double dvl0 = 1.0 - D3_p1 * exp_p1 - D4_p2 * exp_p2 - D5_p3 * exp_p3;
+        if (t1 <= dt) {
+          y_out = vl0 / dt - vth;
+          dy_out = dvl0 / dt;
+          return;
+        }
+        double t2 = t1 - dt;
+        double exp_p1_dt = exp2(-p1 * t2);
+        double exp_p2_dt = exp2(-p2 * t2);
+        double exp_p3_dt = exp2(-p3 * t2);
+        double vl0_dt = D1 + t2 + D3 * exp_p1_dt + D4 * exp_p2_dt + D5 * exp_p3_dt;
+        double dvl0_dt =
+            1.0 - D3_p1 * exp_p1_dt - D4_p2 * exp_p2_dt - D5_p3 * exp_p3_dt;
+        y_out = (vl0 - vl0_dt) / dt - vth;
+        dy_out = (dvl0 - dvl0_dt) / dt;
+      };
+      auto [t_vth, failed] = findRootT(vl_func, t_lower, t_upper, vth_time_tol_,
+                                       find_root_max_iter_);
+      if (failed)
+        throw DmpError("find Vl crossing failed");
+      return t_vth;
+    };
+
+    double t_lower = t0;
+    double t_upper = voCrossingUpperBound() + elmore * 2.0;
+    double load_delay = findCrossing(vth_, t_lower, t_upper);
+    double tl = findCrossing(vl_, t_lower, load_delay);
+    double th = findCrossing(vh_, load_delay, t_upper);
+    double delay = load_delay - vo_delay_;
+    double slew = (th - tl) / slew_derate_;
+    if (delay < 0.0) {
+      if (-delay > vth_time_tol_ * vo_delay_)
+        fail("load delay less than zero");
+      delay = elmore;
+    }
+    if (slew < drvr_slew_) {
+      if ((drvr_slew_ - slew) > vth_time_tol_ * drvr_slew_)
+        fail("load slew less than driver slew");
+      slew = drvr_slew_;
+    }
+    return {delay, slew};
+  } catch (DmpError &error) {
+    fail(error.what());
+    return {elmore_, drvr_slew_};
+  }
+}
+
 ////////////////////////////////////////////////////////////////
 
 DmpOnePole::DmpOnePole(StaState *sta) :
@@ -752,23 +938,22 @@ DmpOnePole::evalDmpEqns()
   if (dt <= 0.0)
     dt = x_[DmpParam::dt] = (t_vl - t_vth) / 100;
 
-  fvec_[DmpFunc::y50] = y(t_vth, t0, dt, ceff_).first - vth_;
-  fvec_[DmpFunc::y20] = y(t_vl, t0, dt, ceff_).first - vl_;
+  double y50 = 0.0;
+  yAndDy(t_vth, t0, dt, ceff_, y50,
+         fjac_[DmpFunc::y50][DmpParam::t0],
+         fjac_[DmpFunc::y50][DmpParam::dt],
+         ignore2);
+  double y20 = 0.0;
+  yAndDy(t_vl, t0, dt, ceff_, y20,
+         fjac_[DmpFunc::y20][DmpParam::t0],
+         fjac_[DmpFunc::y20][DmpParam::dt],
+         ignore2);
+  fvec_[DmpFunc::y50] = y50 - vth_;
+  fvec_[DmpFunc::y20] = y20 - vl_;
 
   if (debug_->check("dmp_ceff", 4)) {
     showX();
     showFvec();
-  }
-
-  std::tie(fjac_[DmpFunc::y20][DmpParam::t0],
-           fjac_[DmpFunc::y20][DmpParam::dt],
-           ignore2) = dy(t_vl, t0, dt, ceff_);
-
-  std::tie(fjac_[DmpFunc::y50][DmpParam::t0],
-           fjac_[DmpFunc::y50][DmpParam::dt],
-           ignore2) = dy(t_vth, t0, dt, ceff_);
-
-  if (debug_->check("dmp_ceff", 4)) {
     showJacobian();
     report_->report(".................");
   }

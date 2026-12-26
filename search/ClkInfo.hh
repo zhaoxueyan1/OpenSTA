@@ -78,7 +78,7 @@ public:
   // Null for clocks because the path cannot point to itself.
   Path *crprClkPath(const StaState *sta);
   const Path *crprClkPath(const StaState *sta) const;
-  VertexId crprClkVertexId(const StaState *sta) const;
+  VertexId crprClkVertexId(const StaState *) const { return crpr_clk_vertex_id_; }
   bool hasCrprClkPin() const { return !crpr_clk_path_.isNull(); }
   // This clk_info/tag is used for a generated clock source path.
   bool isGenClkSrcPath() const { return is_gen_clk_src_path_; }
@@ -101,6 +101,7 @@ private:
   const Pin *clk_src_;
   const Pin *gen_clk_src_;
   Path crpr_clk_path_;
+  VertexId crpr_clk_vertex_id_;
   const ClockUncertainties *uncertainties_;
   Arrival insertion_;
   float latency_;

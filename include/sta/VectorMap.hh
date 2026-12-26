@@ -460,6 +460,14 @@ public:
   key_compare key_comp() const {
     return comp_;
   }
+
+  const storage_type& entries() const {
+    return data_;
+  }
+
+  storage_type& entries() {
+    return data_;
+  }
 };
 
 } // namespace sta

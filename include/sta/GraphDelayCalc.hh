@@ -200,13 +200,20 @@ protected:
 			 ArcDelayCalc *arc_delay_calc,
                          LoadPinIndexMap &load_pin_index_map);
   void initLoadSlews(Vertex *drvr_vertex);
+  struct DrvrParasiticEntry
+  {
+    const Parasitic *parasitic{nullptr};
+    float load_cap{0.0f};
+    bool valid{false};
+  };
   bool findDriverEdgeDelays(Vertex *drvr_vertex,
                             const MultiDrvrNet *multi_drvr,
                             Edge *edge,
                             ArcDelayCalc *arc_delay_calc,
                             LoadPinIndexMap &load_pin_index_map,
                             // Return value.
-                            std::array<bool, RiseFall::index_count> &delay_exists);
+                            std::array<bool, RiseFall::index_count> &delay_exists,
+                            DrvrParasiticEntry *para_cache = nullptr);
   bool findDriverArcDelays(Vertex *drvr_vertex,
                            const MultiDrvrNet *multi_drvr,
                            Edge *edge,
@@ -214,7 +221,8 @@ protected:
                            const Scene *scene,
                            const MinMax *min_max,
                            ArcDelayCalc *arc_delay_calc,
-                           LoadPinIndexMap &load_pin_index_map);
+                           LoadPinIndexMap &load_pin_index_map,
+                           DrvrParasiticEntry *para_cache = nullptr);
   ArcDcalcArgSeq makeArcDcalcArgs(Vertex *drvr_vertex,
                                   const MultiDrvrNet *multi_drvr,
                                   Edge *edge,

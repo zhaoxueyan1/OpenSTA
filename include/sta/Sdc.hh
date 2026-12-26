@@ -260,6 +260,19 @@ public:
                         PathClkOrData clk_data,
                         const RiseFall *rf,
                         const EarlyLate *early_late) const;
+  bool hasTimingDerates() const
+  {
+    return derating_factors_ != nullptr
+      || !net_derating_factors_.empty()
+      || !inst_derating_factors_.empty()
+      || !cell_derating_factors_.empty();
+  }
+  bool hasThruExceptions() const
+  {
+    return !first_thru_pin_exceptions_.empty()
+      || !first_thru_edge_exceptions_.empty()
+      || !first_thru_inst_exceptions_.empty();
+  }
   void unsetTimingDerate();
   static void swapDeratingFactors(Sdc *sdc1,
                                   Sdc *sdc2);
@@ -1030,11 +1043,27 @@ public:
                     const Pin *pin,
                     const RiseFall *rf,
                     const MinMax *min_max) const;
-  bool isPathDelayInternalFrom(const Pin *pin) const;
-  bool isPathDelayInternalFromBreak(const Pin *pin) const;
+  bool isPathDelayInternalFrom(const Pin *pin) const
+  {
+    return !path_delay_internal_from_.empty()
+      && path_delay_internal_from_.contains(pin);
+  }
+  bool isPathDelayInternalFromBreak(const Pin *pin) const
+  {
+    return !path_delay_internal_from_break_.empty()
+      && path_delay_internal_from_break_.contains(pin);
+  }
   const PinSet &pathDelayInternalFrom() const;
-  bool isPathDelayInternalTo(const Pin *pin) const;
-  bool isPathDelayInternalToBreak(const Pin *pin) const;
+  bool isPathDelayInternalTo(const Pin *pin) const
+  {
+    return !path_delay_internal_to_.empty()
+      && path_delay_internal_to_.contains(pin);
+  }
+  bool isPathDelayInternalToBreak(const Pin *pin) const
+  {
+    return !path_delay_internal_to_break_.empty()
+      && path_delay_internal_to_break_.contains(pin);
+  }
   const ExceptionPathSet &exceptions() const { return exceptions_; }
   const ClockGroupsNameMap &clockGroupsNameMap() const
   {

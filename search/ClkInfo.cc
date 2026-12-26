@@ -54,6 +54,7 @@ ClkInfo::ClkInfo(Scene *scene,
   clk_src_(clk_src),
   gen_clk_src_(gen_clk_src),
   crpr_clk_path_(is_propagated ? crpr_clk_path : nullptr),
+  crpr_clk_vertex_id_(crpr_clk_path_.vertexId(sta)),
   uncertainties_(uncertainties),
   insertion_(insertion),
   latency_(latency),
@@ -82,7 +83,7 @@ ClkInfo::findHash(const StaState *sta)
   if (crpr_clk_path_.isNull())
     hashIncr(hash_, vertex_id_null);
   else {
-    hashIncr(hash_, crpr_clk_path_.vertexId(sta));
+    hashIncr(hash_, crpr_clk_vertex_id_);
     hashIncr(hash_, crpr_clk_path_.tag(sta)->hash(false, sta));
   }
 
@@ -110,12 +111,6 @@ const MinMax *
 ClkInfo::minMax() const
 {
   return MinMax::find(min_max_index_);
-}
-
-VertexId
-ClkInfo::crprClkVertexId(const StaState *sta) const
-{
-  return crpr_clk_path_.vertexId(sta);
 }
 
 Path *

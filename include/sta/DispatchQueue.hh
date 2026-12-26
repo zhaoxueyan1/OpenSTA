@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -67,6 +68,8 @@ class DispatchQueue
   using fp_t = std::function<void(int thread)>;
 
 public:
+  using parallel_fn_t = void (*)(void*, size_t);
+
   DispatchQueue(size_t thread_count);
   ~DispatchQueue();
   void setThreadCount(size_t thread_count);
@@ -77,6 +80,11 @@ public:
   void dispatch(fp_t&& op);
   void finishTasks();
 
+  // Zero-allocation barrier parallel-for: invokes fn(ctx, worker_id) for
+  // worker_id in [0, active_threads), where active_threads is clamped to
+  // [1, min(num_threads, getThreadCount())]. Calling thread executes worker 0.
+  void runParallel(size_t num_threads, parallel_fn_t fn, void* ctx);
+
   // Deleted operations
   DispatchQueue(const DispatchQueue& rhs) = delete;
   DispatchQueue& operator=(const DispatchQueue& rhs) = delete;
@@ -84,15 +92,29 @@ public:
   DispatchQueue& operator=(DispatchQueue&& rhs) = delete;
 
 private:
+  struct alignas(64) WorkerSlot
+  {
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<uint8_t> sleeping{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+  };
+
   void dispatch_thread_handler(size_t i);
   void terminateThreads();
+  void wakeOneForQueue();
 
   std::mutex lock_;
+  std::vector<std::unique_ptr<WorkerSlot>> slots_;
   std::vector<std::thread> threads_;
   std::queue<fp_t> q_;
-  std::condition_variable cv_;
+  std::atomic<size_t> q_pending_{0};
+  std::atomic<size_t> q_wake_rr_{0};
   DynamicLatch pending_task_count_latch_;
-  bool quit_ = false;
+  parallel_fn_t parallel_fn_ = nullptr;
+  void* parallel_ctx_ = nullptr;
+  alignas(64) std::atomic<size_t> parallel_remaining_{0};
+  std::atomic<bool> quit_{false};
 };
 
 } // namespace sta

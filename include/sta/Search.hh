@@ -24,7 +24,10 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 
@@ -530,6 +533,18 @@ protected:
                              const MinMax *min_max) const;
   void seedRequireds();
   void seedInvalidRequireds();
+  void ensureInvalidFlagCapacity();
+  void clearInvalidArrivals();
+  void clearInvalidRequireds();
+  void clearInvalidTns();
+  bool hasInvalidArrivals() const {
+    return invalid_arr_count_.load(std::memory_order_relaxed) > 0
+      || !invalid_arrivals_.empty();
+  }
+  bool hasInvalidRequireds() const {
+    return invalid_req_count_.load(std::memory_order_relaxed) > 0
+      || !invalid_requireds_.empty();
+  }
   [[nodiscard]] bool havePendingLatchOutputs();
   void clearPendingLatchOutputs();
   void enqueuePendingLatchOutputs();
@@ -548,6 +563,8 @@ protected:
   // Delete with incremental tns/wns update.
   void deletePathsIncr(Vertex *vertex);
   TagGroup *findTagGroup(TagGroupBldr *tag_bldr);
+  TagGroup *findTagGroup(TagGroup *probe,
+                         TagGroupBldr *tag_bldr);
   void deleteFilterTags();
   void deleteFilterTagGroups();
   void deleteFilterClkInfos();
@@ -601,9 +618,20 @@ protected:
   bool arrivals_exist_{false};
   // Arrivals at start points have been initialized.
   bool arrivals_seeded_{false};
+  static constexpr size_t kInvalidShardCount = 16;
+  static constexpr size_t kInvalidShardMask = kInvalidShardCount - 1;
+  struct alignas(64) InvalidShard
+  {
+    std::mutex lock;
+    std::vector<VertexId> vec;
+  };
+
   // Vertices with invalid arrival times to update and search from.
   VertexSet invalid_arrivals_;
-  std::mutex invalid_arrivals_lock_;
+  std::array<InvalidShard, kInvalidShardCount> invalid_arr_shards_;
+  std::unique_ptr<std::atomic<uint8_t>[]> invalid_arr_flags_;
+  std::atomic<size_t> invalid_arr_count_{0};
+  alignas(64) std::mutex invalid_arrivals_lock_;
   BfsFwdIterator *arrival_iter_;
   ArrivalVisitor *arrival_visitor_;
 
@@ -613,6 +641,12 @@ protected:
   bool requireds_seeded_{false};
   // Vertices with invalid required times to update and search from.
   VertexSet invalid_requireds_;
+  std::array<InvalidShard, kInvalidShardCount> invalid_req_shards_;
+  std::unique_ptr<std::atomic<uint8_t>[]> invalid_req_flags_;
+  std::atomic<size_t> invalid_req_count_{0};
+  std::unique_ptr<std::atomic<uint8_t>[]> invalid_tns_flags_;
+  size_t invalid_flags_cap_{0};
+  alignas(64) std::mutex invalid_requireds_lock_;
   BfsBkwdIterator *required_iter_;
 
   bool tns_exists_{false};
@@ -649,6 +683,7 @@ protected:
   // Holes in tag_groups_ left by deleting filter tag groups.
   std::vector<TagIndex> tag_group_free_indices_;
   std::mutex tag_group_lock_;
+  std::atomic<bool> tag_group_unused_{false};
 
   // Latches data outputs to queue on the next search pass.
   VertexSet pending_latch_outputs_;
@@ -658,6 +693,7 @@ protected:
   std::mutex pending_clk_endpoints_lock_;
 
   VertexSet endpoints_;
+  std::vector<uint8_t> endpoint_flags_;
   bool endpoints_initialized_{false};
   VertexSet invalid_endpoints_;
 

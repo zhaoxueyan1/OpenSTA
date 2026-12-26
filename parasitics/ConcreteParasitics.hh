@@ -25,9 +25,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 
 #include "MinMax.hh"
 #include "Parasitics.hh"
@@ -43,8 +47,8 @@ constexpr size_t min_max_rise_fall_count = MinMax::index_count * RiseFall::index
 // the min values are populated for the min parasitics and
 // max values for max parasitics.
 using MinMaxRiseFallParasitics = std::array<ConcreteParasitic*, min_max_rise_fall_count>;
-using ConcreteParasiticMap = std::map<const Pin*, MinMaxRiseFallParasitics>;
-using ConcreteParasiticNetworkMap = std::map<const Net*, ConcreteParasiticNetwork>;
+using ConcreteParasiticMap = std::unordered_map<const Pin*, MinMaxRiseFallParasitics>;
+using ConcreteParasiticNetworkMap = std::unordered_map<const Net*, ConcreteParasiticNetwork*>;
 
 // This class acts as a BUILDER for parasitics.
 class ConcreteParasitics : public Parasitics
@@ -192,11 +196,33 @@ protected:
   std::string name_;
   std::string filename_;
 
+  static constexpr size_t kShardCount = 64;
+  static constexpr size_t kShardMask = kShardCount - 1;
+  struct alignas(64) DrvrShard
+  {
+    mutable std::shared_mutex lock;
+    ConcreteParasiticMap map;
+  };
+  struct alignas(64) NetShard
+  {
+    mutable std::shared_mutex lock;
+    ConcreteParasiticNetworkMap map;
+  };
+  static inline size_t ptrShard(const void *ptr)
+  {
+    size_t h = reinterpret_cast<uintptr_t>(ptr);
+    h ^= h >> 16;
+    h *= 0x45d9f3bU;
+    h ^= h >> 16;
+    return h & kShardMask;
+  }
+
   // Driver pin to array of parasitics indexed by analysis pt index
-  // and transition.
-  ConcreteParasiticMap drvr_parasitic_map_;
-  ConcreteParasiticNetworkMap parasitic_network_map_;
-  mutable std::mutex lock_;
+  // and transition (sharded for lock-free concurrent reader scaling).
+  std::array<DrvrShard, kShardCount> drvr_shards_;
+  std::array<NetShard, kShardCount> net_shards_;
+  std::atomic<size_t> drvr_parasitic_count_{0};
+  std::atomic<size_t> parasitic_network_count_{0};
 
   friend class ConcretePiElmore;
   friend class ConcreteParasiticNode;

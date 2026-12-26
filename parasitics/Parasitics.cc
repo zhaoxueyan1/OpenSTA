@@ -119,11 +119,15 @@ ParasiticNodeResistorMap
 Parasitics::parasiticNodeResistorMap(const Parasitic *parasitic) const
 {
   ParasiticNodeResistorMap resistor_map;
-  for (ParasiticResistor *resistor : resistors(parasitic)) {
-    ParasiticNode *n1 = node1(resistor);
-    ParasiticNode *n2 = node2(resistor);
-    resistor_map[n1].push_back(resistor);
-    resistor_map[n2].push_back(resistor);
+  ParasiticResistorSeq res_seq = resistors(parasitic);
+  if (!res_seq.empty()) {
+    resistor_map.reserve(res_seq.size() + 2);
+    for (ParasiticResistor *resistor : res_seq) {
+      ParasiticNode *n1 = node1(resistor);
+      ParasiticNode *n2 = node2(resistor);
+      resistor_map[n1].push_back(resistor);
+      resistor_map[n2].push_back(resistor);
+    }
   }
   return resistor_map;
 }
@@ -132,11 +136,15 @@ ParasiticNodeCapacitorMap
 Parasitics::parasiticNodeCapacitorMap(const Parasitic *parasitic) const
 {
   ParasiticNodeCapacitorMap capacitor_map;
-  for (ParasiticCapacitor *capacitor : capacitors(parasitic)) {
-    ParasiticNode *n1 = node1(capacitor);
-    ParasiticNode *n2 = node2(capacitor);
-    capacitor_map[n1].push_back(capacitor);
-    capacitor_map[n2].push_back(capacitor);
+  ParasiticCapacitorSeq cap_seq = capacitors(parasitic);
+  if (!cap_seq.empty()) {
+    capacitor_map.reserve(cap_seq.size() + 2);
+    for (ParasiticCapacitor *capacitor : cap_seq) {
+      ParasiticNode *n1 = node1(capacitor);
+      ParasiticNode *n2 = node2(capacitor);
+      capacitor_map[n1].push_back(capacitor);
+      capacitor_map[n2].push_back(capacitor);
+    }
   }
   return capacitor_map;
 }
@@ -178,6 +186,26 @@ Parasitics::reduceToPiElmore(const Parasitic *parasitic,
 {
   return sta::reduceToPiElmore(parasitic, drvr_pin, rf, coupling_cap_factor_, scene,
                                min_max, this);
+}
+
+void
+Parasitics::reduceToPiElmore(const Parasitic *parasitic,
+                             const Pin *drvr_pin,
+                             const Scene *scene,
+                             const MinMax *min_max)
+{
+  sta::reduceToPiElmoreBatch(parasitic, drvr_pin, coupling_cap_factor_, scene,
+                             min_max, this);
+}
+
+void
+Parasitics::reduceToPiElmore(const Parasitic *parasitic,
+                             const Pin *drvr_pin,
+                             const Scene *scene,
+                             const MinMaxAll *min_max)
+{
+  sta::reduceToPiElmoreBatch(parasitic, drvr_pin, coupling_cap_factor_, scene,
+                             min_max, this);
 }
 
 Parasitic *

@@ -69,7 +69,7 @@ public:
   PathIndexMap *pathIndexMap() const { return path_index_map_; }
   bool hasTag(Tag *tag) const;
   void incrRefCount();
-  void decrRefCount();
+  int decrRefCount();
   int refCount() const { return ref_count_; }
 
 protected:
@@ -125,6 +125,7 @@ public:
                     Path *&match,
                     size_t &path_index);
   Arrival arrival(size_t path_index) const;
+  const Path *path(size_t path_index) const { return &paths_[path_index]; }
   // prev_path == hull
   void setArrival(Tag *tag,
                   const Arrival &arrival);

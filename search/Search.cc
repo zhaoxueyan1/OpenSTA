@@ -316,10 +316,14 @@ Search::clear()
   requireds_seeded_ = false;
   tns_exists_ = false;
   clearWorstSlack();
-  invalid_arrivals_.clear();
+  clearInvalidArrivals();
+  invalid_arr_flags_.reset();
   arrival_iter_->clear();
-  invalid_requireds_.clear();
-  invalid_tns_.clear();
+  clearInvalidRequireds();
+  invalid_req_flags_.reset();
+  clearInvalidTns();
+  invalid_tns_flags_.reset();
+  invalid_flags_cap_ = 0;
   required_iter_->clear();
   endpointsInvalid();
   deletePathGroups();
@@ -461,7 +465,8 @@ Search::deletePaths(Vertex *vertex)
   TagGroup *tag_group = tagGroup(vertex);
   if (tag_group) {
     vertex->deletePaths();
-    tag_group->decrRefCount();
+    if (tag_group->decrRefCount() == 0)
+      tag_group_unused_.store(true, std::memory_order_release);
   }
 }
 
@@ -675,6 +680,8 @@ Search::deleteTagsPrev()
 void
 Search::deleteUnusedTagGroups()
 {
+  if (!tag_group_unused_.exchange(false, std::memory_order_acq_rel))
+    return;
   for (TagGroupIndex i = 0; i < tag_group_next_; i++) {
     TagGroup *group = tag_groups_[i];
     if (group && group->refCount() == 0)
@@ -754,21 +761,150 @@ Search::seedFilterStarts()
 ////////////////////////////////////////////////////////////////
 
 void
+Search::ensureInvalidFlagCapacity()
+{
+  if (!graph_)
+    return;
+  const size_t vcount = graph_->vertexCount();
+  if (vcount <= invalid_flags_cap_)
+    return;
+  const size_t new_cap = vcount + (vcount >> 2) + 1024;
+  auto new_arr = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
+  auto new_req = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
+  auto new_tns = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
+  for (size_t i = 0; i < invalid_flags_cap_; ++i) {
+    new_arr[i].store(invalid_arr_flags_[i].load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+    new_req[i].store(invalid_req_flags_[i].load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+    new_tns[i].store(invalid_tns_flags_[i].load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+  }
+  for (size_t i = invalid_flags_cap_; i < new_cap; ++i) {
+    new_arr[i].store(0, std::memory_order_relaxed);
+    new_req[i].store(0, std::memory_order_relaxed);
+    new_tns[i].store(0, std::memory_order_relaxed);
+  }
+  invalid_arr_flags_ = std::move(new_arr);
+  invalid_req_flags_ = std::move(new_req);
+  invalid_tns_flags_ = std::move(new_tns);
+  invalid_flags_cap_ = new_cap;
+
+  // Migrate any overflow entries that now fit in the flag tables.
+  if (!invalid_arrivals_.empty()) {
+    for (auto itr = invalid_arrivals_.begin(); itr != invalid_arrivals_.end();) {
+      const VertexId vid = graph_->id(*itr);
+      if (vid < invalid_flags_cap_) {
+        if (invalid_arr_flags_[vid].exchange(1, std::memory_order_relaxed) == 0) {
+          invalid_arr_count_.fetch_add(1, std::memory_order_relaxed);
+          invalid_arr_shards_[vid & kInvalidShardMask].vec.push_back(vid);
+        }
+        itr = invalid_arrivals_.erase(itr);
+      }
+      else {
+        ++itr;
+      }
+    }
+  }
+  if (!invalid_requireds_.empty()) {
+    for (auto itr = invalid_requireds_.begin(); itr != invalid_requireds_.end();) {
+      const VertexId vid = graph_->id(*itr);
+      if (vid < invalid_flags_cap_) {
+        if (invalid_req_flags_[vid].exchange(1, std::memory_order_relaxed) == 0) {
+          invalid_req_count_.fetch_add(1, std::memory_order_relaxed);
+          invalid_req_shards_[vid & kInvalidShardMask].vec.push_back(vid);
+        }
+        itr = invalid_requireds_.erase(itr);
+      }
+      else {
+        ++itr;
+      }
+    }
+  }
+  if (!invalid_tns_.empty()) {
+    for (Vertex *vertex : invalid_tns_) {
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_)
+        invalid_tns_flags_[vid].store(1, std::memory_order_relaxed);
+    }
+  }
+}
+
+void
+Search::clearInvalidArrivals()
+{
+  for (auto &shard : invalid_arr_shards_) {
+    for (VertexId vid : shard.vec) {
+      if (vid < invalid_flags_cap_)
+        invalid_arr_flags_[vid].store(0, std::memory_order_relaxed);
+    }
+    shard.vec.clear();
+  }
+  invalid_arr_count_.store(0, std::memory_order_relaxed);
+  invalid_arrivals_.clear();
+}
+
+void
+Search::clearInvalidRequireds()
+{
+  for (auto &shard : invalid_req_shards_) {
+    for (VertexId vid : shard.vec) {
+      if (vid < invalid_flags_cap_)
+        invalid_req_flags_[vid].store(0, std::memory_order_relaxed);
+    }
+    shard.vec.clear();
+  }
+  invalid_req_count_.store(0, std::memory_order_relaxed);
+  invalid_requireds_.clear();
+}
+
+void
+Search::clearInvalidTns()
+{
+  if (graph_ && invalid_flags_cap_ > 0 && !invalid_tns_.empty()) {
+    for (Vertex *vertex : invalid_tns_) {
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_)
+        invalid_tns_flags_[vid].store(0, std::memory_order_relaxed);
+    }
+  }
+  invalid_tns_.clear();
+}
+
+void
 Search::deleteVertexBefore(Vertex *vertex)
 {
+  const VertexId vid = graph_->id(vertex);
   if (arrivals_exist_) {
     deletePathsIncr(vertex);
     arrival_iter_->deleteVertexBefore(vertex);
-    invalid_arrivals_.erase(vertex);
+    if (vid < invalid_flags_cap_) {
+      if (invalid_arr_flags_[vid].exchange(0, std::memory_order_relaxed) != 0)
+        invalid_arr_count_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    else {
+      invalid_arrivals_.erase(vertex);
+    }
     filtered_arrivals_.erase(vertex);
   }
   if (requireds_exist_) {
     required_iter_->deleteVertexBefore(vertex);
-    invalid_requireds_.erase(vertex);
+    if (vid < invalid_flags_cap_) {
+      if (invalid_req_flags_[vid].exchange(0, std::memory_order_relaxed) != 0)
+        invalid_req_count_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    else {
+      invalid_requireds_.erase(vertex);
+    }
+    if (vid < invalid_flags_cap_)
+      invalid_tns_flags_[vid].store(0, std::memory_order_relaxed);
     invalid_tns_.erase(vertex);
   }
-  if (endpoints_initialized_)
+  if (endpoints_initialized_) {
     endpoints_.erase(vertex);
+    if (vid < endpoint_flags_.size())
+      endpoint_flags_[vid] = 0;
+  }
   invalid_endpoints_.erase(vertex);
 }
 
@@ -789,7 +925,7 @@ Search::deleteEdgeBefore(Edge *edge)
 bool
 Search::arrivalsValid()
 {
-  return arrivals_exist_ && invalid_arrivals_.empty();
+  return arrivals_exist_ && !hasInvalidArrivals();
 }
 
 void
@@ -812,11 +948,11 @@ Search::arrivalsInvalid()
     arrival_iter_->clear();
     required_iter_->clear();
     // No need to keep track of incremental updates any more.
-    invalid_arrivals_.clear();
-    invalid_requireds_.clear();
+    clearInvalidArrivals();
+    clearInvalidRequireds();
     tns_exists_ = false;
     clearWorstSlack();
-    invalid_tns_.clear();
+    clearInvalidTns();
   }
 }
 
@@ -826,10 +962,10 @@ Search::requiredsInvalid()
   debugPrint(debug_, "search", 1, "requireds invalid");
   requireds_exist_ = false;
   requireds_seeded_ = false;
-  invalid_requireds_.clear();
+  clearInvalidRequireds();
   tns_exists_ = false;
   clearWorstSlack();
-  invalid_tns_.clear();
+  clearInvalidTns();
 }
 
 void
@@ -839,9 +975,21 @@ Search::arrivalInvalid(Vertex *vertex)
     debugPrint(debug_, "search", 2, "arrival invalid {}",
                vertex->to_string(this));
     if (!arrival_iter_->inQueue(vertex)) {
-      // Lock for StaDelayCalcObserver called by delay calc threads.
-      LockGuard lock(invalid_arrivals_lock_);
-      invalid_arrivals_.insert(vertex);
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_) {
+        if (invalid_arr_flags_[vid].load(std::memory_order_relaxed) == 0
+            && invalid_arr_flags_[vid].exchange(1, std::memory_order_relaxed) == 0) {
+          invalid_arr_count_.fetch_add(1, std::memory_order_relaxed);
+          auto &shard = invalid_arr_shards_[vid & kInvalidShardMask];
+          LockGuard lock(shard.lock);
+          shard.vec.push_back(vid);
+        }
+      }
+      else {
+        // Lock for StaDelayCalcObserver called by delay calc threads.
+        LockGuard lock(invalid_arrivals_lock_);
+        invalid_arrivals_.insert(vertex);
+      }
     }
     tnsInvalid(vertex);
   }
@@ -918,9 +1066,21 @@ Search::requiredInvalid(Vertex *vertex)
     debugPrint(debug_, "search", 2, "required invalid {}",
                vertex->to_string(this));
     if (!required_iter_->inQueue(vertex)) {
-      // Lock for StaDelayCalcObserver called by delay calc threads.
-      LockGuard lock(invalid_arrivals_lock_);
-      invalid_requireds_.insert(vertex);
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_) {
+        if (invalid_req_flags_[vid].load(std::memory_order_relaxed) == 0
+            && invalid_req_flags_[vid].exchange(1, std::memory_order_relaxed) == 0) {
+          invalid_req_count_.fetch_add(1, std::memory_order_relaxed);
+          auto &shard = invalid_req_shards_[vid & kInvalidShardMask];
+          LockGuard lock(shard.lock);
+          shard.vec.push_back(vid);
+        }
+      }
+      else {
+        // Lock for StaDelayCalcObserver called by delay calc threads.
+        LockGuard lock(invalid_requireds_lock_);
+        invalid_requireds_.insert(vertex);
+      }
     }
     tnsInvalid(vertex);
   }
@@ -1051,8 +1211,15 @@ Search::findArrivals(Level level)
 void
 Search::findArrivals1(Level level)
 {
+  if (arrivals_seeded_ && !hasInvalidArrivals() && arrival_iter_->empty()
+      && tags_prev_.empty() && tag_groups_prev_.empty()
+      && debug_->statsLevel() == 0 && !debug_->check("search", 1)) {
+    arrivals_exist_ = true;
+    return;
+  }
   debugPrint(debug_, "search", 1, "find arrivals to level {}", level);
   findArrivalsSeed();
+  ensureInvalidFlagCapacity();
   Stats stats(debug_, report_);
   int arrival_count = arrival_iter_->visitParallel(level, arrival_visitor_);
   deleteTagsPrev();
@@ -1279,11 +1446,20 @@ Search::arrivalsChanged(Vertex *vertex,
     TagGroup *tag_group = tagGroup(vertex);
     if (tag_group == nullptr || tag_group->pathCount() != tag_bldr->pathCount())
       return true;
-    for (auto const [tag1, path_index1] : *tag_group->pathIndexMap()) {
-      Path *path1 = &paths1[path_index1];
-      Path *path2 = tag_bldr->tagMatchPath(tag1);
-      if (path2 == nullptr
-          || path1->tag(this) != path2->tag(this)
+    const auto &e1 = tag_group->pathIndexMap()->entries();
+    const auto &e2 = tag_bldr->pathIndexMap().entries();
+    const size_t n = e1.size();
+    if (n != e2.size())
+      return true;
+    const auto comp = tag_bldr->pathIndexMap().key_comp();
+    for (size_t i = 0; i < n; ++i) {
+      const Tag *t1 = e1[i].first;
+      const Tag *t2 = e2[i].first;
+      if (t1 != t2 && (comp(t1, t2) || comp(t2, t1)))
+        return true;
+      const Path *path1 = &paths1[e1[i].second];
+      const Path *path2 = tag_bldr->path(e2[i].second);
+      if (path1->tag(this) != path2->tag(this)
           || !delayEqual(path1->arrival(), path2->arrival(), this)
           || path1->prevEdge(this) != path2->prevEdge(this)
           || path1->prevArc(this) != path2->prevArc(this)
@@ -1461,9 +1637,31 @@ Search::findClockVertices(VertexSet &vertices)
 void
 Search::seedInvalidArrivals()
 {
-  for (Vertex *vertex : invalid_arrivals_)
-    arrival_iter_->enqueue(vertex);
-  invalid_arrivals_.clear();
+  size_t total = 0;
+  for (const auto &shard : invalid_arr_shards_)
+    total += shard.vec.size();
+  if (total > 0) {
+    std::vector<VertexId> merged;
+    merged.reserve(total);
+    for (auto &shard : invalid_arr_shards_) {
+      if (!shard.vec.empty()) {
+        merged.insert(merged.end(), shard.vec.begin(), shard.vec.end());
+        shard.vec.clear();
+      }
+    }
+    if (merged.size() > 1)
+      std::sort(merged.begin(), merged.end());
+    for (VertexId vid : merged) {
+      if (invalid_arr_flags_[vid].exchange(0, std::memory_order_relaxed) != 0)
+        arrival_iter_->enqueue(graph_->vertex(vid));
+    }
+    invalid_arr_count_.store(0, std::memory_order_relaxed);
+  }
+  if (!invalid_arrivals_.empty()) {
+    for (Vertex *vertex : invalid_arrivals_)
+      arrival_iter_->enqueue(vertex);
+    invalid_arrivals_.clear();
+  }
 }
 
 // Find all of the clock leaf pins.
@@ -2011,13 +2209,17 @@ PathVisitor::visitEdge(const Pin *from_pin,
     TimingArcSet *arc_set = edge->timingArcSet();
     VertexPathIterator from_iter(from_vertex, search_);
     const Mode *prev_mode = nullptr;
+    bool prev_mode_ok = false;
     while (from_iter.hasNext()) {
       Path *from_path = from_iter.next();
       const Mode *mode = from_path->mode(this);
-      if (mode == prev_mode
-          || (pred_->searchFrom(from_vertex, mode) && pred_->searchThru(edge, mode)
-              && pred_->searchTo(to_vertex, mode))) {
+      if (mode != prev_mode) {
         prev_mode = mode;
+        prev_mode_ok = pred_->searchFrom(from_vertex, mode)
+            && pred_->searchThru(edge, mode)
+            && pred_->searchTo(to_vertex, mode);
+      }
+      if (prev_mode_ok) {
         const MinMax *min_max = from_path->minMax(this);
         const RiseFall *from_rf = from_path->transition(this);
         TimingArc *arc1, *arc2;
@@ -2378,6 +2580,13 @@ Search::clkInfoWithCrprClkPath(const ClkInfo *from_clk_info,
 }
 
 // Find tag for a path starting with from_tag going thru edge.
+static inline size_t
+tagsTableRfIndex(size_t tag_index,
+                 const RiseFall *rf)
+{
+  return (tag_index / RiseFall::index_count) * RiseFall::index_count + rf->index();
+}
+
 // Return nullptr if the result tag completes a false path.
 Tag *
 Search::thruTag(Tag *from_tag,
@@ -2385,6 +2594,12 @@ Search::thruTag(Tag *from_tag,
                 const RiseFall *to_rf,
                 TagSet *tag_cache)
 {
+  if (from_tag->states() == nullptr
+      && !from_tag->isSegmentStart()
+      && from_tag->inputDelay() == nullptr
+      && !from_tag->scene()->sdc()->hasThruExceptions()) {
+    return tags_[tagsTableRfIndex(from_tag->index(), to_rf)];
+  }
   const Pin *from_pin = edge->from(graph_)->pin();
   Vertex *to_vertex = edge->to(graph_);
   const Pin *to_pin = to_vertex->pin();
@@ -2532,13 +2747,6 @@ Search::thruClkInfo(Path *from_path,
   return to_clk_info;
 }
 
-static size_t
-tagsTableRfIndex(size_t tag_index,
-                 const RiseFall *rf)
-{
-  return (tag_index / RiseFall::index_count) * RiseFall::index_count + rf->index();
-}
-
 // Find the tag for a path going from from_tag thru edge to to_pin.
 Tag *
 Search::mutateTag(Tag *from_tag,
@@ -2651,8 +2859,15 @@ TagGroup *
 Search::findTagGroup(TagGroupBldr *tag_bldr)
 {
   TagGroup probe(tag_bldr, this);
+  return findTagGroup(&probe, tag_bldr);
+}
+
+TagGroup *
+Search::findTagGroup(TagGroup *probe,
+                     TagGroupBldr *tag_bldr)
+{
   LockGuard lock(tag_group_lock_);
-  TagGroup *tag_group = findKey(*tag_group_set_, &probe);
+  TagGroup *tag_group = findKey(*tag_group_set_, probe);
   if (tag_group == nullptr) {
     TagGroupIndex tag_group_index;
     if (tag_group_free_indices_.empty())
@@ -2691,7 +2906,11 @@ Search::setVertexArrivals(Vertex *vertex,
   else {
     TagGroup *prev_tag_group = tagGroup(vertex);
     Path *prev_paths = vertex->paths();
-    TagGroup *tag_group = findTagGroup(tag_bldr);
+    TagGroup probe(tag_bldr, this);
+    TagGroup *tag_group =
+        (prev_tag_group != nullptr && TagGroupEqual()(prev_tag_group, &probe))
+            ? prev_tag_group
+            : findTagGroup(&probe, tag_bldr);
     if (tag_group == prev_tag_group) {
       tag_bldr->copyPaths(tag_group, prev_paths);
       requiredInvalid(vertex);
@@ -2699,7 +2918,8 @@ Search::setVertexArrivals(Vertex *vertex,
     else {
       if (prev_tag_group) {
         vertex->deletePaths();
-        prev_tag_group->decrRefCount();
+        if (prev_tag_group->decrRefCount() == 0)
+          tag_group_unused_.store(true, std::memory_order_release);
         requiredInvalid(vertex);
       }
       size_t path_count = tag_group->pathCount();
@@ -3027,9 +3247,11 @@ Search::deratedDelay(const Vertex *from_vertex,
                      DcalcAPIndex dcalc_ap,
                      const Sdc *sdc)
 {
-  float derate = timingDerate(from_vertex, arc, edge, is_clk, sdc, min_max);
   const ArcDelay &delay = graph_->arcDelay(edge, arc, dcalc_ap);
-  return delayProduct(delay, derate, this);;
+  if (!sdc->hasTimingDerates())
+    return delay;
+  float derate = timingDerate(from_vertex, arc, edge, is_clk, sdc, min_max);
+  return delayProduct(delay, derate, this);
 }
 
 float
@@ -3151,12 +3373,19 @@ Search::findRequireds()
 void
 Search::findRequireds(Level level)
 {
+  if (requireds_seeded_ && !hasInvalidRequireds() && required_iter_->empty()
+      && tags_prev_.empty() && tag_groups_prev_.empty()
+      && debug_->statsLevel() == 0 && !debug_->check("search", 1)) {
+    requireds_exist_ = true;
+    return;
+  }
   Stats stats(debug_, report_);
   debugPrint(debug_, "search", 1, "find requireds to level {}", level);
   RequiredVisitor req_visitor(this);
   if (!requireds_seeded_)
     seedRequireds();
   seedInvalidRequireds();
+  ensureInvalidFlagCapacity();
   int required_count = required_iter_->visitParallel(level, &req_visitor);
   deleteTagsPrev();
   requireds_exist_ = true;
@@ -3177,7 +3406,20 @@ Search::seedRequireds()
 VertexSet &
 Search::endpoints()
 {
+  auto setEndpointFlag = [&](Vertex *vertex, bool is_end) {
+    const VertexId vid = graph_->id(vertex);
+    if (is_end) {
+      if (vid >= endpoint_flags_.size())
+        endpoint_flags_.resize(
+            std::max<size_t>(vid + 1, graph_->vertexCount()), 0);
+      endpoint_flags_[vid] = 1;
+    }
+    else if (vid < endpoint_flags_.size()) {
+      endpoint_flags_[vid] = 0;
+    }
+  };
   if (!endpoints_initialized_) {
+    endpoint_flags_.assign(graph_->vertexCount(), 0);
     VertexIterator vertex_iter(graph_);
     while (vertex_iter.hasNext()) {
       Vertex *vertex = vertex_iter.next();
@@ -3185,6 +3427,7 @@ Search::endpoints()
         debugPrint(debug_, "endpoint", 2, "insert {}",
                    vertex->to_string(this));
         endpoints_.insert(vertex);
+        setEndpointFlag(vertex, true);
       }
     }
     endpoints_initialized_ = true;
@@ -3195,11 +3438,13 @@ Search::endpoints()
         debugPrint(debug_, "endpoint", 2, "insert {}",
                    vertex->to_string(this));
         endpoints_.insert(vertex);
+        setEndpointFlag(vertex, true);
       }
       else {
         if (debug_->check("endpoint", 2) && endpoints_.contains(vertex))
           report_->report("endpoint: remove {}", vertex->to_string(this));
         endpoints_.erase(vertex);
+        setEndpointFlag(vertex, false);
       }
     }
     invalid_endpoints_.clear();
@@ -3217,6 +3462,15 @@ Search::endpointInvalid(Vertex *vertex)
 bool
 Search::isEndpoint(Vertex *vertex) const
 {
+  if (endpoints_initialized_) {
+    const VertexId vid = graph_->id(vertex);
+    if (invalid_endpoints_.empty()) {
+      return vid < endpoint_flags_.size() && endpoint_flags_[vid] != 0;
+    }
+    if (vid < endpoint_flags_.size() && !invalid_endpoints_.contains(vertex)) {
+      return endpoint_flags_[vid] != 0;
+    }
+  }
   for (const Mode *mode : modes_) {
     if (isEndpoint(vertex, search_thru_, mode))
       return true;
@@ -3276,6 +3530,7 @@ void
 Search::endpointsInvalid()
 {
   endpoints_.clear();
+  endpoint_flags_.clear();
   endpoints_initialized_ = false;
   invalid_endpoints_.clear();
 }
@@ -3283,9 +3538,31 @@ Search::endpointsInvalid()
 void
 Search::seedInvalidRequireds()
 {
-  for (Vertex *vertex : invalid_requireds_)
-    required_iter_->enqueue(vertex);
-  invalid_requireds_.clear();
+  size_t total = 0;
+  for (const auto &shard : invalid_req_shards_)
+    total += shard.vec.size();
+  if (total > 0) {
+    std::vector<VertexId> merged;
+    merged.reserve(total);
+    for (auto &shard : invalid_req_shards_) {
+      if (!shard.vec.empty()) {
+        merged.insert(merged.end(), shard.vec.begin(), shard.vec.end());
+        shard.vec.clear();
+      }
+    }
+    if (merged.size() > 1)
+      std::sort(merged.begin(), merged.end());
+    for (VertexId vid : merged) {
+      if (invalid_req_flags_[vid].exchange(0, std::memory_order_relaxed) != 0)
+        required_iter_->enqueue(graph_->vertex(vid));
+    }
+    invalid_req_count_.store(0, std::memory_order_relaxed);
+  }
+  if (!invalid_requireds_.empty()) {
+    for (Vertex *vertex : invalid_requireds_)
+      required_iter_->enqueue(vertex);
+    invalid_requireds_.clear();
+  }
 }
 
 ////////////////////////////////////////////////////////////////
@@ -3466,7 +3743,7 @@ RequiredVisitor::visit(Vertex *vertex)
 
 bool
 RequiredVisitor::visitFromToPath(const Pin *,
-                                 Vertex * /* from_vertex */,
+                                 Vertex *from_vertex,
                                  const RiseFall *from_rf,
                                  Tag *from_tag,
                                  Path *from_path,
@@ -3486,12 +3763,15 @@ RequiredVisitor::visitFromToPath(const Pin *,
                to_rf->shortName(), min_max->to_string());
     debugPrint(debug_, "search", 3, "  from tag {:2}: {}", from_tag->index(),
                from_tag->to_string(this));
-    size_t path_index = from_path->pathIndex(this);
+    size_t path_index = static_cast<size_t>(from_path - from_vertex->paths());
     const MinMax *req_min = min_max->opposite();
     TagGroup *to_tag_group = search_->tagGroup(to_vertex);
     // Check to see if to_tag was pruned.
-    if (to_tag_group && to_tag_group->hasTag(to_tag)) {
-      size_t to_path_index = to_tag_group->pathIndex(to_tag);
+    size_t to_path_index = 0;
+    bool to_exists = false;
+    if (to_tag_group)
+      to_tag_group->pathIndex(to_tag, to_path_index, to_exists);
+    if (to_exists) {
       Path &to_path = to_vertex->paths()[to_path_index];
       const Required &to_required = to_path.required();
       Required from_required = delayDiff(to_required, arc_delay, this);
@@ -3723,6 +4003,12 @@ void
 Search::tnsInvalid(Vertex *vertex)
 {
   if ((tns_exists_ || worst_slacks_) && isEndpoint(vertex)) {
+    const VertexId vid = graph_->id(vertex);
+    if (vid < invalid_flags_cap_) {
+      if (invalid_tns_flags_[vid].load(std::memory_order_relaxed) != 0
+          || invalid_tns_flags_[vid].exchange(1, std::memory_order_relaxed) != 0)
+        return;
+    }
     debugPrint(debug_, "tns", 2, "tns invalid {}", vertex->to_string(this));
     LockGuard lock(tns_lock_);
     invalid_tns_.insert(vertex);
@@ -3746,7 +4032,7 @@ Search::updateInvalidTns()
         worst_slacks_->updateWorstSlacks(vertex, slacks);
     }
   }
-  invalid_tns_.clear();
+  clearInvalidTns();
 }
 
 void
@@ -3862,6 +4148,46 @@ Search::wnsTnsPreamble()
   findAllArrivals();
   // Required times are only needed at endpoints.
   if (requireds_seeded_) {
+    size_t total = 0;
+    for (const auto &shard : invalid_req_shards_)
+      total += shard.vec.size();
+    if (total > 0) {
+      std::vector<VertexId> pending;
+      pending.reserve(total);
+      for (auto &shard : invalid_req_shards_) {
+        if (!shard.vec.empty()) {
+          pending.insert(pending.end(), shard.vec.begin(), shard.vec.end());
+          shard.vec.clear();
+        }
+      }
+      if (pending.size() > 1)
+        std::sort(pending.begin(), pending.end());
+      VertexId prev_vid = vertex_id_null;
+      for (VertexId vid : pending) {
+        if (vid == prev_vid)
+          continue;
+        prev_vid = vid;
+        if (invalid_req_flags_[vid].load(std::memory_order_relaxed) == 0)
+          continue;
+        Vertex *vertex = graph_->vertex(vid);
+        debugPrint(debug_, "search", 2, "tns update required {}",
+                   vertex->to_string(this));
+        if (isEndpoint(vertex)) {
+          invalid_req_flags_[vid].store(0, std::memory_order_relaxed);
+          invalid_req_count_.fetch_sub(1, std::memory_order_relaxed);
+          seedRequired(vertex);
+          // If the endpoint has fanout it's required time
+          // depends on downstream checks, so enqueue it to
+          // force required propagation to it's level if
+          // the required time is requested later.
+          if (vertex->hasFanout())
+            required_iter_->enqueue(vertex);
+        }
+        else {
+          invalid_req_shards_[vid & kInvalidShardMask].vec.push_back(vid);
+        }
+      }
+    }
     for (auto itr = invalid_requireds_.begin(); itr != invalid_requireds_.end();) {
       Vertex *vertex = *itr;
       debugPrint(debug_, "search", 2, "tns update required {}",

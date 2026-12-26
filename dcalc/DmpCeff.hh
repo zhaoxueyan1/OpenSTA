@@ -80,6 +80,14 @@ protected:
                                         double t0,
                                         double dt,
                                         double cl);
+  void yAndDy(double t,
+              double t0,
+              double dt,
+              double cl,
+              double &y_val,
+              double &dydt0,
+              double &dyddt,
+              double &dydcl);
   double y0dt(double t,
               double cl);
   double y0dcl(double t,
@@ -219,6 +227,8 @@ public:
             double rpi,
             double c1) override;
   std::pair<double, double> gateDelaySlew() override;
+  std::pair<double, double> loadDelaySlew(const Pin *load_pin,
+                                          double elmore) override;
   void evalDmpEqns() override;
 
 protected:
@@ -228,6 +238,7 @@ protected:
 
 private:
   void findDriverParamsPi();
+  std::pair<double, double> findDriverDelaySlewPi();
   double ipiIceff(double t0,
                   double dt,
                   double ceff_time,

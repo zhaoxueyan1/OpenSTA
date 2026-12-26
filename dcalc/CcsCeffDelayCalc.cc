@@ -454,7 +454,7 @@ CcsCeffDelayCalc::findVlTime(double v,
   double t_init = region_ramp_times_[0];
   double t_final = region_ramp_times_[region_count_];
   auto [time, failed] =
-    findRoot([&](double t, double &y, double &dy) {
+    findRootT([&](double t, double &y, double &dy) {
       vLoad(t, elmore, y, dy);
       y -= v;
     },

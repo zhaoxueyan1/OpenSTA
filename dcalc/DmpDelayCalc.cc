@@ -30,6 +30,7 @@
 #include "Network.hh"
 #include "Parasitics.hh"
 #include "PortDirection.hh"
+#include "Scene.hh"
 #include "Sdc.hh"
 #include "TableModel.hh"
 #include "TimingArc.hh"
@@ -44,6 +45,11 @@ public:
   DmpCeffElmoreDelayCalc(StaState *sta);
   ArcDelayCalc *copy() override;
   std::string_view name() const override { return "dmp_ceff_elmore"; }
+  using LumpedCapDelayCalc::reduceParasitic;
+  void reduceParasitic(const Parasitic *parasitic_network,
+                       const Net *net,
+                       const Scene *scene,
+                       const MinMaxAll *min_max) override;
   ArcDcalcResult inputPortDelay(const Pin *port_pin,
                                 float in_slew,
                                 const RiseFall *rf,
@@ -78,6 +84,44 @@ ArcDelayCalc *
 DmpCeffElmoreDelayCalc::copy()
 {
   return new DmpCeffElmoreDelayCalc(*this);
+}
+
+void
+DmpCeffElmoreDelayCalc::reduceParasitic(const Parasitic *parasitic_network,
+                                        const Net *net,
+                                        const Scene *scene,
+                                        const MinMaxAll *min_max)
+{
+  if (scene == nullptr) {
+    DelayCalcBase::reduceParasitic(parasitic_network, net, scene, min_max);
+    return;
+  }
+  Parasitics *first_parasitics = nullptr;
+  bool same_parasitics = true;
+  for (const MinMax *mm : min_max->range()) {
+    Parasitics *p = scene->parasitics(mm);
+    if (!p) {
+      same_parasitics = false;
+      break;
+    }
+    if (!first_parasitics)
+      first_parasitics = p;
+    else if (p != first_parasitics) {
+      same_parasitics = false;
+      break;
+    }
+  }
+  if (!same_parasitics || !first_parasitics) {
+    DelayCalcBase::reduceParasitic(parasitic_network, net, scene, min_max);
+    return;
+  }
+  NetConnectedPinIterator *pin_iter = network_->connectedPinIterator(net);
+  while (pin_iter->hasNext()) {
+    const Pin *pin = pin_iter->next();
+    if (network_->isDriver(pin))
+      first_parasitics->reduceToPiElmore(parasitic_network, pin, scene, min_max);
+  }
+  delete pin_iter;
 }
 
 ArcDcalcResult

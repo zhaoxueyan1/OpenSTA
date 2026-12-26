@@ -758,8 +758,8 @@ ConcreteParasitics::~ConcreteParasitics()
 bool
 ConcreteParasitics::haveParasitics()
 {
-  return !drvr_parasitic_map_.empty()
-    || !parasitic_network_map_.empty();
+  return drvr_parasitic_count_.load(std::memory_order_relaxed) > 0
+    || parasitic_network_count_.load(std::memory_order_relaxed) > 0;
 }
 
 void
@@ -777,24 +777,37 @@ ConcreteParasitics::deleteParasitics()
 void
 ConcreteParasitics::deleteParasiticsImpl()
 {
-  for (auto &[drvr, parasitics] : drvr_parasitic_map_) {
-    for (size_t i = 0; i < min_max_rise_fall_count; i++)
-      delete parasitics[i];
+  for (auto &shard : drvr_shards_) {
+    std::unique_lock<std::shared_mutex> lock(shard.lock);
+    for (auto &[drvr, parasitics] : shard.map) {
+      for (size_t i = 0; i < min_max_rise_fall_count; i++)
+        delete parasitics[i];
+    }
+    shard.map.clear();
   }
-  drvr_parasitic_map_.clear();
+  drvr_parasitic_count_.store(0, std::memory_order_relaxed);
 
-  parasitic_network_map_.clear();
+  for (auto &shard : net_shards_) {
+    std::unique_lock<std::shared_mutex> lock(shard.lock);
+    for (auto &[net, network_parasitic] : shard.map)
+      delete network_parasitic;
+    shard.map.clear();
+  }
+  parasitic_network_count_.store(0, std::memory_order_relaxed);
 }
 
 void
 ConcreteParasitics::deleteParasitics(const Pin *drvr_pin)
 {
-  auto itr = drvr_parasitic_map_.find(drvr_pin);
-  if (itr != drvr_parasitic_map_.end()) {
+  auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
+  if (itr != shard.map.end()) {
     const MinMaxRiseFallParasitics &parasitics = itr->second;
     for (size_t i = 0; i < min_max_rise_fall_count; i++)
       delete parasitics[i];
-    drvr_parasitic_map_.erase(itr);
+    shard.map.erase(itr);
+    drvr_parasitic_count_.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -802,10 +815,12 @@ void
 ConcreteParasitics::deleteParasitics(const Net *net)
 {
   PinSet *drivers = network_->drivers(net);
-  for (auto drvr_pin : *drivers)
-    deleteParasitics(drvr_pin);
+  if (drivers) {
+    for (auto drvr_pin : *drivers)
+      deleteParasitics(drvr_pin);
+  }
 
-  parasitic_network_map_.erase(net);
+  deleteParasiticNetwork(net);
 }
 
 float
@@ -863,7 +878,7 @@ ConcreteParasitics::loadPinCapacitanceChanged(const Pin *pin)
 void
 ConcreteParasitics::deleteReducedParasitics(const Net *net)
 {
-  if (!drvr_parasitic_map_.empty()) {
+  if (drvr_parasitic_count_.load(std::memory_order_relaxed) > 0) {
     PinSet *drivers = network_->drivers(net);
     if (drivers) {
       for (auto drvr_pin : *drivers)
@@ -876,7 +891,7 @@ ConcreteParasitics::deleteReducedParasitics(const Net *net)
 void
 ConcreteParasitics::deleteReducedParasitics(const Pin *pin)
 {
-  if (!drvr_parasitic_map_.empty()) {
+  if (drvr_parasitic_count_.load(std::memory_order_relaxed) > 0) {
     PinSet *drivers = network_->drivers(pin);
     if (drivers) {
       for (auto drvr_pin : *drivers)
@@ -912,9 +927,10 @@ ConcreteParasitics::findPiElmore(const Pin *drvr_pin,
                                  const RiseFall *rf,
                                  const MinMax *min_max) const
 {
-  LockGuard lock(lock_);
-  auto itr = drvr_parasitic_map_.find(drvr_pin);
-  if (itr != drvr_parasitic_map_.end()) {
+  const auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::shared_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
+  if (itr != shard.map.end()) {
     const MinMaxRiseFallParasitics &parasitics = itr->second;
     ConcreteParasitic *parasitic = parasitics[minMaxRiseFallIndex(min_max, rf)];
     if (parasitic && parasitic->isPiElmore())
@@ -931,11 +947,12 @@ ConcreteParasitics::makePiElmore(const Pin *drvr_pin,
                                  float rpi,
                                  float c1)
 {
-  LockGuard lock(lock_);
-  auto itr = drvr_parasitic_map_.find(drvr_pin);
+  auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
   ConcretePiElmore *pi_elmore = nullptr;
   size_t mm_rf_index = minMaxRiseFallIndex(min_max, rf);
-  if (itr != drvr_parasitic_map_.end()) {
+  if (itr != shard.map.end()) {
     MinMaxRiseFallParasitics &parasitics = itr->second;
     ConcreteParasitic *parasitic = parasitics[mm_rf_index];
     if (parasitic && parasitic->isPiElmore()) {
@@ -950,11 +967,12 @@ ConcreteParasitics::makePiElmore(const Pin *drvr_pin,
     }
   }
   else {
-    MinMaxRiseFallParasitics &parasitics = drvr_parasitic_map_[drvr_pin];
+    MinMaxRiseFallParasitics &parasitics = shard.map[drvr_pin];
     for (size_t i = 0; i < min_max_rise_fall_count; i++)
       parasitics[i] = nullptr;
     pi_elmore = new ConcretePiElmore(c2, rpi, c1);
     parasitics[mm_rf_index] = pi_elmore;
+    drvr_parasitic_count_.fetch_add(1, std::memory_order_relaxed);
   }
   return pi_elmore;
 }
@@ -1029,9 +1047,10 @@ ConcreteParasitics::findPiPoleResidue(const Pin *drvr_pin,
                                       const RiseFall *rf,
                                       const MinMax *min_max) const
 {
-  LockGuard lock(lock_);
-  auto itr = drvr_parasitic_map_.find(drvr_pin);
-  if (itr != drvr_parasitic_map_.end()) {
+  const auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::shared_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
+  if (itr != shard.map.end()) {
     const MinMaxRiseFallParasitics &parasitics = itr->second;
     size_t mm_rf_index = minMaxRiseFallIndex(min_max, rf);
     ConcreteParasitic *parasitic = parasitics[mm_rf_index];
@@ -1049,11 +1068,12 @@ ConcreteParasitics::makePiPoleResidue(const Pin *drvr_pin,
                                       float rpi,
                                       float c1)
 {
-  LockGuard lock(lock_);
-  auto itr = drvr_parasitic_map_.find(drvr_pin);
+  auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
   ConcretePiPoleResidue *pi_pole_residue = nullptr;
   size_t mm_rf_index = minMaxRiseFallIndex(min_max, rf);
-  if (itr != drvr_parasitic_map_.end()) {
+  if (itr != shard.map.end()) {
     MinMaxRiseFallParasitics &parasitics = itr->second;
     ConcreteParasitic *parasitic = parasitics[mm_rf_index];
     if (parasitic && parasitic->isPoleResidue()) {
@@ -1068,11 +1088,12 @@ ConcreteParasitics::makePiPoleResidue(const Pin *drvr_pin,
     }
   }
   else {
-    MinMaxRiseFallParasitics &parasitics = drvr_parasitic_map_[drvr_pin];
+    MinMaxRiseFallParasitics &parasitics = shard.map[drvr_pin];
     for (size_t i = 0; i < min_max_rise_fall_count; i++)
       parasitics[i] = nullptr;
     pi_pole_residue = new ConcretePiPoleResidue(c2, rpi, c1);
     parasitics[mm_rf_index] = pi_pole_residue;
+    drvr_parasitic_count_.fetch_add(1, std::memory_order_relaxed);
   }
   return pi_pole_residue;
 }
@@ -1138,10 +1159,11 @@ ConcreteParasitics::isParasiticNetwork(const Parasitic *parasitic) const
 Parasitic *
 ConcreteParasitics::findParasiticNetwork(const Net *net)
 {
-  LockGuard lock(lock_);
-  auto itr = parasitic_network_map_.find(net);
-  if (itr != parasitic_network_map_.end())
-    return &itr->second;
+  const auto &shard = net_shards_[ptrShard(net)];
+  std::shared_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(net);
+  if (itr != shard.map.end())
+    return itr->second;
   else
     return nullptr;
 }
@@ -1149,17 +1171,15 @@ ConcreteParasitics::findParasiticNetwork(const Net *net)
 Parasitic *
 ConcreteParasitics::findParasiticNetwork(const Pin *pin)
 {
-  if (!parasitic_network_map_.empty()) {
-    LockGuard lock(lock_);
-    if (!parasitic_network_map_.empty()) {
-      // Only call findParasiticNet if parasitics exist.
-      const Net *net = findParasiticNet(pin);
-
-      if (!parasitic_network_map_.empty()) {
-        auto itr = parasitic_network_map_.find(net);
-        if (itr != parasitic_network_map_.end())
-          return &itr->second;
-      }
+  if (parasitic_network_count_.load(std::memory_order_relaxed) > 0) {
+    // Only call findParasiticNet if parasitics exist.
+    const Net *net = findParasiticNet(pin);
+    if (net) {
+      const auto &shard = net_shards_[ptrShard(net)];
+      std::shared_lock<std::shared_mutex> lock(shard.lock);
+      auto itr = shard.map.find(net);
+      if (itr != shard.map.end())
+        return itr->second;
     }
   }
   return nullptr;
@@ -1169,23 +1189,37 @@ Parasitic *
 ConcreteParasitics::makeParasiticNetwork(const Net *net,
                                          bool includes_pin_caps)
 {
-  LockGuard lock(lock_);
-  auto itr = parasitic_network_map_.find(net);
-  if (itr != parasitic_network_map_.end()) {
-    parasitic_network_map_.erase(itr);
-    for (const Pin *drvr_pin : *network_->drivers(net))
-      deleteParasitics(drvr_pin);
+  auto &shard = net_shards_[ptrShard(net)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(net);
+  ConcreteParasiticNetwork *network_parasitic =
+    new ConcreteParasiticNetwork(net, includes_pin_caps, network_);
+  if (itr != shard.map.end()) {
+    delete itr->second;
+    itr->second = network_parasitic;
+    if (PinSet *drivers = network_->drivers(net)) {
+      for (const Pin *drvr_pin : *drivers)
+        deleteParasitics(drvr_pin);
+    }
   }
-  parasitic_network_map_.emplace(net, ConcreteParasiticNetwork(net, includes_pin_caps,
-                                                               network_));
-  return &parasitic_network_map_.find(net)->second;
+  else {
+    shard.map.emplace(net, network_parasitic);
+    parasitic_network_count_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return network_parasitic;
 }
 
 void
 ConcreteParasitics::deleteParasiticNetwork(const Net *net)
 {
-  LockGuard lock(lock_);
-  parasitic_network_map_.erase(net);
+  auto &shard = net_shards_[ptrShard(net)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(net);
+  if (itr != shard.map.end()) {
+    delete itr->second;
+    shard.map.erase(itr);
+    parasitic_network_count_.fetch_sub(1, std::memory_order_relaxed);
+  }
 }
 
 const Net *

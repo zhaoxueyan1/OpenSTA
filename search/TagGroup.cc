@@ -77,10 +77,10 @@ TagGroup::incrRefCount()
   ref_count_++;
 }
 
-void
+int
 TagGroup::decrRefCount()
 {
-  ref_count_--;
+  return --ref_count_;
 }
 
 size_t
@@ -96,6 +96,13 @@ TagGroup::hash(PathIndexMap *path_index_map,
 bool
 TagGroup::hasTag(Tag *tag) const
 {
+  const auto &entries = path_index_map_->entries();
+  if (entries.size() <= 16) {
+    for (const auto &entry : entries) {
+      if (entry.first == tag)
+        return true;
+    }
+  }
   return path_index_map_->contains(tag);
 }
 
@@ -104,7 +111,7 @@ TagGroup::pathIndex(Tag *tag) const
 {
   size_t path_index;
   bool exists;
-  findKeyValue(path_index_map_, tag, path_index, exists);
+  pathIndex(tag, path_index, exists);
   if (exists)
     return path_index;
   else
@@ -116,6 +123,16 @@ TagGroup::pathIndex(Tag *tag,
                     size_t &path_index,
                     bool &exists) const
 {
+  const auto &entries = path_index_map_->entries();
+  if (entries.size() <= 16) {
+    for (const auto &entry : entries) {
+      if (entry.first == tag) {
+        path_index = entry.second;
+        exists = true;
+        return;
+      }
+    }
+  }
   findKeyValue(path_index_map_, tag, path_index, exists);
 }
 
@@ -198,6 +215,16 @@ TagGroupBldr::tagMatchPath(Tag *tag,
   // Find matching group tag.
   // Match is not necessarily equal to original tag because it
   // must only satisfy tagMatch.
+  const auto &entries = path_index_map_.entries();
+  if (entries.size() <= 16) {
+    for (const auto &entry : entries) {
+      if (entry.first == tag) {
+        path_index = entry.second;
+        match = &paths_[path_index];
+        return;
+      }
+    }
+  }
   bool exists;
   findKeyValue(path_index_map_, tag, path_index, exists);
   if (exists)
@@ -304,6 +331,24 @@ void
 TagGroupBldr::copyPaths(TagGroup *tag_group,
                         Path *paths)
 {
+  const auto &src = path_index_map_.entries();
+  const auto &dst = tag_group->pathIndexMap()->entries();
+  const size_t n = src.size();
+  if (n == dst.size()) {
+    const auto comp = path_index_map_.key_comp();
+    bool aligned = true;
+    for (size_t i = 0; i < n; ++i) {
+      const Tag *t1 = src[i].first;
+      const Tag *t2 = dst[i].first;
+      if (t1 != t2 && (comp(t1, t2) || comp(t2, t1))) {
+        aligned = false;
+        break;
+      }
+      paths[dst[i].second] = paths_[src[i].second];
+    }
+    if (aligned)
+      return;
+  }
   for (auto const [tag1, path_index1] : path_index_map_) {
     size_t path_index2;
     bool exists2;
@@ -327,15 +372,19 @@ static bool
 pathIndexMapEqual(const PathIndexMap *path_index_map1,
                   const PathIndexMap *path_index_map2)
 {
-  if (path_index_map1->size() == path_index_map2->size()) {
-    for (auto const [tag1, path_index1] : *path_index_map1) {
-      if (!path_index_map2->contains(tag1))
-        return false;
-    }
-    return true;
-  }
-  else
+  const auto &e1 = path_index_map1->entries();
+  const auto &e2 = path_index_map2->entries();
+  const size_t n = e1.size();
+  if (n != e2.size())
     return false;
+  const auto comp = path_index_map1->key_comp();
+  for (size_t i = 0; i < n; ++i) {
+    const Tag *t1 = e1[i].first;
+    const Tag *t2 = e2[i].first;
+    if (t1 != t2 && (comp(t1, t2) || comp(t2, t1)))
+      return false;
+  }
+  return true;
 }
 
 bool

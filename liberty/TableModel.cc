@@ -1075,48 +1075,81 @@ Table::findValue(float axis_value1,
     return findValueOrder3(axis_value1, axis_value2, axis_value3);
 }
 
+static inline size_t
+findValueIndexFast(float value,
+                   const float *vals,
+                   size_t size)
+{
+  if (size <= 1 || value <= vals[0])
+    return 0;
+  if (value >= vals[size - 1])
+    return size - 2;
+  if (size <= 16) {
+    size_t idx = 0;
+    const size_t limit = size - 2;
+    while (idx < limit && value >= vals[idx + 1])
+      ++idx;
+    return idx;
+  }
+  int lower = -1;
+  int upper = static_cast<int>(size);
+  while (upper - lower > 1) {
+    int mid = (upper + lower) >> 1;
+    if (value >= vals[mid])
+      lower = mid;
+    else
+      upper = mid;
+  }
+  return static_cast<size_t>(lower);
+}
+
 float
 Table::findValueOrder2(float axis_value1,
                        float axis_value2) const
 {
-  size_t size1 = axis1_->size();
-  size_t size2 = axis2_->size();
+  const FloatSeq &vals1 = axis1_->values();
+  const FloatSeq &vals2 = axis2_->values();
+  const size_t size1 = vals1.size();
+  const size_t size2 = vals2.size();
   if (size1 == 1) {
     if (size2 == 1)
-      return value(0, 0);
-    size_t axis_index2 = axis2_->findAxisIndex(axis_value2);
-    double x2 = axis_value2;
-    double y00 = value(0, axis_index2);
-    double x2l = axis2_->axisValue(axis_index2);
-    double x2u = axis2_->axisValue(axis_index2 + 1);
-    double dx2 = (x2 - x2l) / (x2u - x2l);
-    double y01 = value(0, axis_index2 + 1);
+      return values_table_[0][0];
+    const size_t axis_index2 = findValueIndexFast(axis_value2, vals2.data(), size2);
+    const double x2 = axis_value2;
+    const float *row0 = values_table_[0].data();
+    const double y00 = row0[axis_index2];
+    const double x2l = vals2[axis_index2];
+    const double x2u = vals2[axis_index2 + 1];
+    const double dx2 = (x2 - x2l) / (x2u - x2l);
+    const double y01 = row0[axis_index2 + 1];
     return (1 - dx2) * y00 + dx2 * y01;
   }
   if (size2 == 1) {
-    size_t axis_index1 = axis1_->findAxisIndex(axis_value1);
-    double x1 = axis_value1;
-    double y00 = value(axis_index1, 0);
-    double x1l = axis1_->axisValue(axis_index1);
-    double x1u = axis1_->axisValue(axis_index1 + 1);
-    double dx1 = (x1 - x1l) / (x1u - x1l);
-    double y10 = value(axis_index1 + 1, 0);
+    const size_t axis_index1 = findValueIndexFast(axis_value1, vals1.data(), size1);
+    const double x1 = axis_value1;
+    const double y00 = values_table_[axis_index1][0];
+    const double x1l = vals1[axis_index1];
+    const double x1u = vals1[axis_index1 + 1];
+    const double dx1 = (x1 - x1l) / (x1u - x1l);
+    const double y10 = values_table_[axis_index1 + 1][0];
     return (1 - dx1) * y00 + dx1 * y10;
   }
-  size_t axis_index1 = axis1_->findAxisIndex(axis_value1);
-  size_t axis_index2 = axis2_->findAxisIndex(axis_value2);
-  double x1 = axis_value1;
-  double x2 = axis_value2;
-  double y00 = value(axis_index1, axis_index2);
-  double x1l = axis1_->axisValue(axis_index1);
-  double x1u = axis1_->axisValue(axis_index1 + 1);
-  double dx1 = (x1 - x1l) / (x1u - x1l);
-  double y10 = value(axis_index1 + 1, axis_index2);
-  double y11 = value(axis_index1 + 1, axis_index2 + 1);
-  double x2l = axis2_->axisValue(axis_index2);
-  double x2u = axis2_->axisValue(axis_index2 + 1);
-  double dx2 = (x2 - x2l) / (x2u - x2l);
-  double y01 = value(axis_index1, axis_index2 + 1);
+  const size_t axis_index1 = findValueIndexFast(axis_value1, vals1.data(), size1);
+  const size_t axis_index2 = findValueIndexFast(axis_value2, vals2.data(), size2);
+  const double x1 = axis_value1;
+  const double x2 = axis_value2;
+  const float *row0 = values_table_[axis_index1].data();
+  const float *row1 = values_table_[axis_index1 + 1].data();
+  const double y00 = row0[axis_index2];
+  const double x1l = vals1[axis_index1];
+  const double x1u = vals1[axis_index1 + 1];
+  const double dx1 = (x1 - x1l) / (x1u - x1l);
+  const double y10 = row1[axis_index2];
+  const double y11 = row1[axis_index2 + 1];
+  const double x2l = vals2[axis_index2];
+  const double x2u = vals2[axis_index2 + 1];
+  const double dx2 = (x2 - x2l) / (x2u - x2l);
+  const double y01 = row0[axis_index2 + 1];
   return (1 - dx1) * (1 - dx2) * y00
     + dx1 * (1 - dx2) * y10
     + dx1 * dx2 * y11

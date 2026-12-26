@@ -206,7 +206,7 @@ SimObserver::SimObserver(StaState *sta) :
 LogicValue
 Sim::simValue(const Vertex *vertex) const
 {
-  if (vertex->hasSimValue()) {
+  if (vertex->hasSimValue() && !sim_value_map_.empty()) {
     LogicValue value;
     bool exists;
     findKeyValue(sim_value_map_, vertex->pin(), value, exists);
@@ -219,6 +219,8 @@ Sim::simValue(const Vertex *vertex) const
 LogicValue
 Sim::simValue(const Pin *pin) const
 {
+  if (sim_value_map_.empty())
+    return LogicValue::unknown;
   Vertex *vertex = graph_->pinLoadVertex(pin);
   if (vertex)
     return simValue(vertex);
@@ -248,7 +250,7 @@ Sim::isConstant(const Pin *pin) const
 TimingSense
 Sim::simTimingSense(const Edge *edge) const
 {
-  if (edge->hasSimSense()) {
+  if (edge->hasSimSense() && !edge_timing_sense_map_.empty()) {
     TimingSense sense;
     bool exists;
     findKeyValue(edge_timing_sense_map_, edge, sense, exists);
