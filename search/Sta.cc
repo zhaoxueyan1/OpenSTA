@@ -4882,6 +4882,7 @@ Sta::deleteEdge(Edge *edge)
     for (Mode *mode : modes_)
       mode->sdc()->clkHpinDisablesChanged(edge->from(graph_)->pin());
   }
+  graph_delay_calc_->deleteEdgeBefore(edge);
   graph_->deleteEdge(edge);
 }
 

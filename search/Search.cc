@@ -371,9 +371,11 @@ Search::deleteTags()
 {
   for (TagGroupIndex i = 0; i < tag_group_next_; i++) {
     TagGroup *group = tag_groups_[i];
+    tag_groups_[i] = nullptr;
     delete group;
   }
   tag_group_next_ = 0;
+  tag_group_unused_.store(false, std::memory_order_relaxed);
   tag_group_set_->clear();
   tag_group_free_indices_.clear();
 
@@ -896,10 +898,10 @@ Search::deleteVertexBefore(Vertex *vertex)
     else {
       invalid_requireds_.erase(vertex);
     }
-    if (vid < invalid_flags_cap_)
-      invalid_tns_flags_[vid].store(0, std::memory_order_relaxed);
-    invalid_tns_.erase(vertex);
   }
+  if (vid < invalid_flags_cap_)
+    invalid_tns_flags_[vid].store(0, std::memory_order_relaxed);
+  invalid_tns_.erase(vertex);
   if (endpoints_initialized_) {
     endpoints_.erase(vertex);
     if (vid < endpoint_flags_.size())
@@ -3030,7 +3032,7 @@ TagGroup *
 Search::tagGroup(const Vertex *vertex) const
 {
   TagGroupIndex index = vertex->tagGroupIndex();
-  if (index == tag_group_index_max)
+  if (index == tag_group_index_max || index >= tag_group_next_)
     return nullptr;
   else
     return tag_groups_[index];

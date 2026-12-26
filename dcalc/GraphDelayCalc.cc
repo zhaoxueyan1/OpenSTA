@@ -277,12 +277,41 @@ GraphDelayCalc::deleteVertexBefore(Vertex *vertex)
   iter_->deleteVertexBefore(vertex);
   if (incremental_)
     invalid_delays_.erase(vertex);
+  if (!invalid_check_edges_.empty() || !invalid_latch_edges_.empty()) {
+    LockGuard lock(invalid_edge_lock_);
+    VertexInEdgeIterator in_iter(vertex, graph_);
+    while (in_iter.hasNext()) {
+      Edge *edge = in_iter.next();
+      if (edge->role()->isTimingCheck())
+        invalid_check_edges_.erase(edge);
+      else if (edge->role() == TimingRole::latchDtoQ())
+        invalid_latch_edges_.erase(edge);
+    }
+    VertexOutEdgeIterator out_iter(vertex, graph_);
+    while (out_iter.hasNext()) {
+      Edge *edge = out_iter.next();
+      if (edge->role()->isTimingCheck())
+        invalid_check_edges_.erase(edge);
+      else if (edge->role() == TimingRole::latchDtoQ())
+        invalid_latch_edges_.erase(edge);
+    }
+  }
   MultiDrvrNet *multi_drvr = multiDrvrNet(vertex);
   if (multi_drvr) {
     // Don't bother incrementally updating MultiDrvrNet.
     for (Vertex *drvr_vertex : multi_drvr->drvrs())
       multi_drvr_net_map_.erase(drvr_vertex);
     delete multi_drvr;
+  }
+}
+
+void
+GraphDelayCalc::deleteEdgeBefore(Edge *edge)
+{
+  if (!invalid_check_edges_.empty() || !invalid_latch_edges_.empty()) {
+    LockGuard lock(invalid_edge_lock_);
+    invalid_check_edges_.erase(edge);
+    invalid_latch_edges_.erase(edge);
   }
 }
 
@@ -340,6 +369,8 @@ void
 GraphDelayCalc::findDelays(Level level)
 {
   if (arc_delay_calc_) {
+    if (delays_seeded_)
+      iter_->ensureSize();
     if (delays_seeded_ && invalid_delays_.empty() && iter_->empty()
         && invalid_check_edges_.empty() && invalid_latch_edges_.empty()
         && debug_->statsLevel() == 0 && !debug_->check("delay_calc", 1)) {
@@ -1409,7 +1440,10 @@ GraphDelayCalc::loadCap(const Pin *drvr_pin,
   MultiDrvrNet *multi_drvr = nullptr;
   if (graph_) {
     Vertex *drvr_vertex = graph_->pinDrvrVertex(drvr_pin);
-    multi_drvr = multiDrvrNet(drvr_vertex);
+    if (drvr_vertex) {
+      LockGuard lock(multi_drvr_lock_);
+      multi_drvr = multiDrvrNet(drvr_vertex);
+    }
   }
   const Parasitic *parasitic;
   parasiticLoad(drvr_pin, rf, scene, min_max, multi_drvr, arc_delay_calc_,
@@ -1499,7 +1533,10 @@ GraphDelayCalc::netCaps(const Pin *drvr_pin,
   MultiDrvrNet *multi_drvr = nullptr;
   if (graph_) {
     Vertex *drvr_vertex = graph_->pinDrvrVertex(drvr_pin);
-    multi_drvr = multiDrvrNet(drvr_vertex);
+    if (drvr_vertex) {
+      LockGuard lock(multi_drvr_lock_);
+      multi_drvr = multiDrvrNet(drvr_vertex);
+    }
   }
   netCaps(drvr_pin, rf, scene, min_max, multi_drvr,
           pin_cap, wire_cap, fanout, has_net_load);
@@ -1675,7 +1712,7 @@ GraphDelayCalc::findCheckEdgeDelays(Edge *edge,
                        delayAsString(check_delay, this));
             graph_->setArcDelay(edge, arc, ap_index, check_delay);
             delay_changed = true;
-            arc_delay_calc_->finishDrvrPin();
+            arc_delay_calc->finishDrvrPin();
           }
         }
       }

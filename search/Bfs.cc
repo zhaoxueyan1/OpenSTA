@@ -210,24 +210,28 @@ BfsIterator::visitParallel(Level to_level,
         }
       };
 
+      VertexSeq work_vertices;
       while (levelLessOrEqual(first_level_, last_level_)
              && levelLessOrEqual(first_level_, to_level)) {
         VertexSeq &level_vertices = queue_[first_level_];
         Level level = first_level_;
         incrLevel(first_level_);
-        if (!level_vertices.empty()) {
-          size_t vertex_count = level_vertices.size();
+        while (!level_vertices.empty()) {
+          // Move level vertices out before visiting so any concurrent
+          // same-level enqueue() (e.g., ref-pin input delays / bidirect
+          // slews) appends into queue_[level] without reallocating the
+          // buffer workers are reading.
+          work_vertices.clear();
+          work_vertices.swap(level_vertices);
+          size_t vertex_count = work_vertices.size();
           if (vertex_count < kMinParVertices) {
-            // Use index loop in case a visitor enqueues at this same level.
-            for (size_t i = 0; i < level_vertices.size(); i++) {
-              Vertex *vertex = level_vertices[i];
+            for (Vertex *vertex : work_vertices) {
               if (vertex) {
                 checkLevel(vertex, level);
                 vertex->setBfsInQueue(bfs_index_, false);
                 visitor->visit(vertex);
               }
             }
-            vertex_count = level_vertices.size();
           }
           else {
             size_t active_threads =
@@ -243,7 +247,7 @@ BfsIterator::visitParallel(Level to_level,
                 std::clamp<size_t>(vertex_count / (active_threads * 4), 4, 32);
             LevelCtx ctx;
             ctx.self = this;
-            ctx.level_vertices = &level_vertices;
+            ctx.level_vertices = &work_vertices;
             ctx.worker_visitors = visitors.data();
             ctx.level = level;
             ctx.bfs_index = bfs_index_;
@@ -252,7 +256,6 @@ BfsIterator::visitParallel(Level to_level,
             ctx.next_idx.store(0, std::memory_order_relaxed);
             dispatch_queue_->runParallel(active_threads, runChunk, &ctx);
           }
-          level_vertices.clear();
           visit_count += vertex_count;
         }
       }

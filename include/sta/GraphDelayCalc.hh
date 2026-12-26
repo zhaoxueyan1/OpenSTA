@@ -64,6 +64,7 @@ public:
   virtual void delayInvalid(Vertex *vertex);
   virtual void delayInvalid(const Pin *pin);
   virtual void deleteVertexBefore(Vertex *vertex);
+  virtual void deleteEdgeBefore(Edge *edge);
   virtual void levelChangedBefore(Vertex *vertex);
   // Reset to virgin state.
   virtual void clear();
@@ -318,7 +319,7 @@ protected:
   SearchPred *search_non_latch_pred_;
   BfsFwdIterator *iter_;
   MultiDrvrNetMap multi_drvr_net_map_;
-  std::mutex multi_drvr_lock_;
+  mutable std::mutex multi_drvr_lock_;
   // Percentage (0.0:1.0) change in delay that causes downstream
   // delays to be recomputed during incremental delay calculation.
   float incremental_delay_tolerance_{0.0};

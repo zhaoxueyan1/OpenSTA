@@ -1080,7 +1080,7 @@ findValueIndexFast(float value,
                    const float *vals,
                    size_t size)
 {
-  if (size <= 1 || value <= vals[0])
+  if (size <= 1 || !(value > vals[0]))
     return 0;
   if (value >= vals[size - 1])
     return size - 2;

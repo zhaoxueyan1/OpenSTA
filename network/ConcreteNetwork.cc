@@ -1751,7 +1751,11 @@ ConcreteInstance::addChild(ConcreteInstance *child)
 void
 ConcreteInstance::deleteChild(ConcreteInstance *child)
 {
-  children_->erase(child->name());
+  if (children_ == nullptr || child == nullptr)
+    return;
+  auto itr = children_->find(child->name());
+  if (itr != children_->end() && itr->second == child)
+    children_->erase(itr);
 }
 
 void
