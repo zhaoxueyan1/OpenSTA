@@ -36,6 +36,7 @@ public:
   LumpedCapDelayCalc(StaState *sta);
   ArcDelayCalc *copy() override;
   std::string_view name() const override { return "lumped_cap"; }
+  bool canCacheParasitic() const override { return true; }
   Parasitic *findParasitic(const Pin *drvr_pin,
                            const RiseFall *rf,
                            const Scene *scene,

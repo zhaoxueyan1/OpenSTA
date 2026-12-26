@@ -994,12 +994,14 @@ GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
   DrvrParasiticEntry stack_cache[16];
   std::vector<DrvrParasiticEntry> heap_cache;
   DrvrParasiticEntry *para_cache = nullptr;
-  if (cache_size <= 16) {
-    para_cache = stack_cache;
-  }
-  else {
-    heap_cache.resize(cache_size);
-    para_cache = heap_cache.data();
+  if (arc_delay_calc->canCacheParasitic()) {
+    if (cache_size <= 16) {
+      para_cache = stack_cache;
+    }
+    else {
+      heap_cache.resize(cache_size);
+      para_cache = heap_cache.data();
+    }
   }
   VertexInEdgeIterator edge_iter(drvr_vertex, graph_);
   while (edge_iter.hasNext()) {
@@ -1503,10 +1505,11 @@ GraphDelayCalc::parasiticLoad(const Pin *drvr_pin,
   parasitic = arc_delay_calc->findParasitic(drvr_pin, rf, scene, min_max);
   // set_load net has precedence over parasitics.
   if (!has_net_load && parasitic) {
-    if (parasitics->isParasiticNetwork(parasitic))
+    if (parasitics->isParasiticNetwork(parasitic)
+        && !parasitics->includesPinCaps(parasitic))
       wire_cap += parasitics->capacitance(parasitic);
     else {
-      // PiModel includes both pin and external caps.
+      // Pi models and networks extracted with pin caps already include loads.
       float parasitic_cap = parasitics->capacitance(parasitic);
       if (parasitic_cap >= pin_cap)
 	wire_cap = parasitic_cap - pin_cap;

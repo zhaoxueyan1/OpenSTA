@@ -32,7 +32,10 @@
 #include <cmath> // abs
 #include <cstddef>
 #include <cstdio>
+#include <memory>
 #include <numbers>
+#include <utility>
+#include <vector>
 
 #include "ArcDelayCalc.hh"
 #include "Arnoldi.hh"
@@ -131,6 +134,8 @@ public:
   ~ArnoldiDelayCalc() override;
   ArcDelayCalc *copy() override;
   std::string_view name() const override { return "arnoldi"; }
+  // The reduced rcmodel belongs to this calculator for one arc.
+  bool canCacheParasitic() const override { return false; }
   Parasitic *findParasitic(const Pin *drvr_pin,
                            const RiseFall *rf,
                            const Scene *scene,
@@ -173,7 +178,8 @@ public:
                                  double derate);
 
 private:
-  ArcDcalcResult gateDelaySlew(const LibertyCell *drvr_cell,
+  ArcDcalcResult gateDelaySlew(rcmodel *model,
+                               const LibertyCell *drvr_cell,
                                const TimingArc *arc,
                                const GateTableModel *table_model,
                                const Slew &in_slew,
@@ -238,7 +244,9 @@ private:
                  double *c_x1,
                  double *c_y1);
 
-  rcmodel *rcmodel_{nullptr};
+  // Parallel drivers can need several reductions before finishDrvrPin().
+  // Raw networks returned as a fallback remain owned by the parasitics DB.
+  std::vector<std::unique_ptr<rcmodel>> reductions_;
   int _pinNmax;
   double *_delayV;
   double *_slewV;
@@ -285,7 +293,6 @@ ArnoldiDelayCalc::~ArnoldiDelayCalc()
   free(_delayV);
   free(_slewV);
   delete reduce_;
-  delete rcmodel_;
 }
 
 Parasitic *
@@ -316,11 +323,20 @@ ArnoldiDelayCalc::findParasitic(const Pin *drvr_pin,
   }
     
   if (parasitic_network) {
-    rcmodel_ = reduce_->reduceToArnoldi(parasitic_network, drvr_pin,
-                                        parasitics->couplingCapFactor(),
-                                        drvr_rf, scene, min_max);
-    // Arnoldi parasitics are their own class that are not saved in the parasitic db.
-    parasitic = rcmodel_;
+    std::unique_ptr<rcmodel> model(reduce_->reduceToArnoldi(
+        parasitic_network, drvr_pin, parasitics->couplingCapFactor(),
+        drvr_rf, scene, min_max));
+    if (model) {
+      parasitic = model.get();
+      reductions_.push_back(std::move(model));
+    }
+    else {
+      // Partial RC cannot supply wire delay. Preserve its capacitance for
+      // GraphDelayCalc and use the lumped delay path for this driver only.
+      debugPrint(debug_, "arnoldi", 1, "lumped fallback for {}",
+                 network_->pathName(drvr_pin));
+      parasitic = parasitic_network;
+    }
   }
   return parasitic;
 }
@@ -339,8 +355,7 @@ ArnoldiDelayCalc::reduceParasitic(const Parasitic *,
 void
 ArnoldiDelayCalc::finishDrvrPin()
 {
-  delete rcmodel_;
-  rcmodel_ = nullptr;
+  reductions_.clear();
 }
 
 ArcDcalcResult
@@ -352,15 +367,14 @@ ArnoldiDelayCalc::inputPortDelay(const Pin *,
                                  const Scene *,
                                  const MinMax *)
 {
-  rcmodel_ = nullptr;
   _delayV[0] = 0.0;
   _slewV[0] = in_slew;
 
   LibertyLibrary *drvr_library = network_->defaultLibertyLibrary();
   ArcDcalcResult dcalc_result(load_pin_index_map.size());
-  if (parasitic) {
-    rcmodel_ = reinterpret_cast<rcmodel*>(const_cast<Parasitic*>(parasitic));
-    pin_n_ = rcmodel_->n;
+  auto *cparasitic = static_cast<const ConcreteParasitic *>(parasitic);
+  if (auto *model = dynamic_cast<const rcmodel *>(cparasitic)) {
+    pin_n_ = model->n;
     if (pin_n_ >= _pinNmax) {
       _pinNmax *= 2;
       if (pin_n_ >= _pinNmax) _pinNmax += pin_n_;
@@ -369,7 +383,7 @@ ArnoldiDelayCalc::inputPortDelay(const Pin *,
       _slewV = (double*)realloc(_slewV,_pinNmax * sizeof(double));
     }
 
-    pin_n_ = rcmodel_->n;
+    pin_n_ = model->n;
     double slew_derate = drvr_library->slewDerateFromLibrary();
     double lo_thresh = drvr_library->slewLowerThreshold(rf);
     double hi_thresh = drvr_library->slewUpperThreshold(rf);
@@ -379,13 +393,13 @@ ArnoldiDelayCalc::inputPortDelay(const Pin *,
     double c_log = c->vlg;
 
     for (int j=1;j<pin_n_;j++) {
-      double elmore = rcmodel_->elmore(j);
+      double elmore = model->elmore(j);
       double wire_delay = std::numbers::ln2 * elmore;
       double load_slew = in_slew + c_log*elmore/slew_derate;
       _delayV[j] = wire_delay;
       _slewV[j] = load_slew;
 
-      const Pin *load_pin = rcmodel_->pinV[j];
+      const Pin *load_pin = model->pinV[j];
       auto load_idx_itr = load_pin_index_map.find(load_pin);
       if (load_idx_itr != load_pin_index_map.end()) {
         size_t load_idx = load_idx_itr->second;
@@ -410,13 +424,13 @@ ArnoldiDelayCalc::gateDelay(const Pin *drvr_pin,
                             const MinMax *min_max)
 {
   const LibertyCell *drvr_cell = arc->from()->libertyCell();
-  ConcreteParasitic *cparasitic =
-    reinterpret_cast<ConcreteParasitic*>(const_cast<Parasitic*>(parasitic));
-  rcmodel_ = dynamic_cast<rcmodel*>(cparasitic);
+  auto *cparasitic = static_cast<ConcreteParasitic *>(const_cast<Parasitic *>(parasitic));
+  auto *model = dynamic_cast<rcmodel *>(cparasitic);
   GateTableModel *table_model = arc->gateTableModel(scene, min_max);
-  if (table_model && rcmodel_) {
+  if (table_model && model) {
     const Pvt *pvt = pinPvt(drvr_pin, scene, min_max);
-    return gateDelaySlew(drvr_cell, arc, table_model, in_slew, load_pin_index_map, pvt);
+    return gateDelaySlew(model, drvr_cell, arc, table_model, in_slew,
+                         load_pin_index_map, pvt);
   }
   else
     return LumpedCapDelayCalc::gateDelay(drvr_pin, arc, in_slew, load_cap,
@@ -424,14 +438,15 @@ ArnoldiDelayCalc::gateDelay(const Pin *drvr_pin,
 }
 
 ArcDcalcResult
-ArnoldiDelayCalc::gateDelaySlew(const LibertyCell *drvr_cell,
+ArnoldiDelayCalc::gateDelaySlew(rcmodel *model,
+                                const LibertyCell *drvr_cell,
                                 const TimingArc *arc,
                                 const GateTableModel *table_model,
                                 const Slew &in_slew,
                                 const LoadPinIndexMap &load_pin_index_map,
                                 const Pvt *pvt)
 {
-  pin_n_ = rcmodel_->n;
+  pin_n_ = model->n;
   if (pin_n_ >= _pinNmax) {
     _pinNmax *= 2;
     if (pin_n_ >= _pinNmax) _pinNmax += pin_n_;
@@ -440,7 +455,7 @@ ArnoldiDelayCalc::gateDelaySlew(const LibertyCell *drvr_cell,
   }
 
   ArcDcalcResult dcalc_result(load_pin_index_map.size());
-  pin_n_ = rcmodel_->n;
+  pin_n_ = model->n;
   const RiseFall *rf = arc->toEdge()->asRiseFall();
   if (table_model && rf) {
     const LibertyLibrary *drvr_library = drvr_cell->libertyLibrary();
@@ -450,30 +465,28 @@ ArnoldiDelayCalc::gateDelaySlew(const LibertyCell *drvr_cell,
     bool rising = (rf == RiseFall::rise());
     delay_work_set_thresholds(delay_work_, lo_thresh, hi_thresh, rising,
                               slew_derate);
-    if (rcmodel_->order > 0) {
+    if (model->order > 0) {
       timing_table tab;
       tab.table = table_model;
       tab.cell = drvr_cell;
       tab.pvt = pvt;
       tab.in_slew = delayAsFloat(in_slew);
-      ar1_ceff_delay(delay_work_, &tab, rcmodel_,
+      ar1_ceff_delay(delay_work_, &tab, model,
                      _delayV, _slewV);
     }
     dcalc_result.setGateDelay(_delayV[0]);
     dcalc_result.setDrvrSlew(_slewV[0]);
 
-    if (rcmodel_) {
-      for (int i = 0; i < rcmodel_->n; i++) {
-        const Pin *load_pin = rcmodel_->pinV[i];
-        auto load_idx_itr = load_pin_index_map.find(load_pin);
-        if (load_idx_itr != load_pin_index_map.end()) {
-          size_t load_idx = load_idx_itr->second;
-          double wire_delay = _delayV[i] - _delayV[0];
-          double load_slew = _slewV[i];
-          thresholdAdjust(load_pin, drvr_library, rf, wire_delay, load_slew);
-          dcalc_result.setWireDelay(load_idx, wire_delay);
-          dcalc_result.setLoadSlew(load_idx, load_slew);
-        }
+    for (int i = 0; i < model->n; i++) {
+      const Pin *load_pin = model->pinV[i];
+      auto load_idx_itr = load_pin_index_map.find(load_pin);
+      if (load_idx_itr != load_pin_index_map.end()) {
+        size_t load_idx = load_idx_itr->second;
+        double wire_delay = _delayV[i] - _delayV[0];
+        double load_slew = _slewV[i];
+        thresholdAdjust(load_pin, drvr_library, rf, wire_delay, load_slew);
+        dcalc_result.setWireDelay(load_idx, wire_delay);
+        dcalc_result.setLoadSlew(load_idx, load_slew);
       }
     }
   }
@@ -509,7 +522,7 @@ arnoldi1::~arnoldi1()
 }
 
 double
-arnoldi1::elmore(int k)
+arnoldi1::elmore(int k) const
 {
   if (order==0) return 0.0;
   if (order==1) return d[0];

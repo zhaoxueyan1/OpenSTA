@@ -259,6 +259,9 @@ public:
                                        const MinMax *min_max,
                                        int digits) = 0;
   virtual void finishDrvrPin() = 0;
+  // Only reuse findParasitic results across arcs if finishDrvrPin does
+  // not release them. Calculators owning temporary reductions opt out.
+  virtual bool canCacheParasitic() const { return false; }
 };
 
 } // namespace sta

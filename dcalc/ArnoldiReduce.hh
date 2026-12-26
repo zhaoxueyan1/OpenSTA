@@ -61,11 +61,11 @@ public:
                            const MinMax *min_max);
 
 protected:
-  void loadWork();
+  bool loadWork();
   rcmodel *makeRcmodelDrv();
   void allocPoints();
   void allocTerms(int nterms);
-  ts_point *findPt(ParasiticNode *node);
+  ts_point *findPt(ParasiticNode *node) const;
   void makeRcmodelDfs(ts_point *pdrv);
   void getRC();
   float pinCapacitance(ParasiticNode *node);

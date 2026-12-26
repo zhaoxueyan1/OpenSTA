@@ -159,11 +159,10 @@ ArnoldiReduce::reduceToArnoldi(Parasitic *parasitic,
   parasitics_ = scene->parasitics(min_max);
   parasitic_network_ = reinterpret_cast<ConcreteParasiticNetwork *>(parasitic);
 
-  loadWork();
-  return makeRcmodelDrv();
+  return loadWork() ? makeRcmodelDrv() : nullptr;
 }
 
-void
+bool
 ArnoldiReduce::loadWork()
 {
   pt_map_.clear();
@@ -183,12 +182,13 @@ ArnoldiReduce::loadWork()
         subnode_count++;
     }
   }
-  ts_pointN = subnode_count + 1 + termN;
+  // Pack internal nodes and terminals contiguously so DFS coverage is exact.
+  ts_pointN = subnode_count + termN;
   ts_edgeN = resistor_count;
   allocPoints();
   allocTerms(termN);
   ts_point *p0 = ts_pointV;
-  pterm0 = p0 + subnode_count + 1;
+  pterm0 = p0 + subnode_count;
   ts_point *pend = p0 + ts_pointN;
   ts_point *p;
   ts_edge *e0 = ts_edgeV;
@@ -233,6 +233,8 @@ ArnoldiReduce::loadWork()
   for (ParasiticResistor *resistor : resistors) {
     ts_point *pt1 = findPt(parasitics_->node1(resistor));
     ts_point *pt2 = findPt(parasitics_->node2(resistor));
+    if (!pt1 || !pt2)
+      return false;
     e->from = pt1;
     e->to = pt2;
     e->resistor_ = resistor;
@@ -254,6 +256,7 @@ ArnoldiReduce::loadWork()
     if (e->to != e->from)
       e->to->eV[e->to->eN++] = e;
   }
+  return true;
 }
 
 void
@@ -314,9 +317,11 @@ ArnoldiReduce::allocTerms(int nterms)
 }
 
 ts_point *
-ArnoldiReduce::findPt(ParasiticNode *node)
+ArnoldiReduce::findPt(ParasiticNode *node) const
 {
-  return &ts_pointV[pt_map_[reinterpret_cast<ConcreteParasiticNode *>(node)]];
+  // A missing terminal must never alias the first internal RC node.
+  const auto it = pt_map_.find(node);
+  return it == pt_map_.end() ? nullptr : &ts_pointV[it->second];
 }
 
 rcmodel *
@@ -325,7 +330,12 @@ ArnoldiReduce::makeRcmodelDrv()
   ParasiticNode *drv_node =
       parasitics_->findParasiticNode(parasitic_network_, drvr_pin_);
   ts_point *pdrv = findPt(drv_node);
+  if (!pdrv || !pdrv->is_term || pdrv->eN == 0)
+    return nullptr;
   makeRcmodelDfs(pdrv);
+  // Only visited points have a valid tree index and incoming edge.
+  if (ts_ordN != ts_pointN)
+    return nullptr;
   getRC();
   if (ctot_ < 1e-22)  // 1e-10ps
     return nullptr;
@@ -450,13 +460,11 @@ ArnoldiReduce::getRC()
   for (ParasiticCapacitor *capacitor : parasitics_->capacitors(parasitic_network_)) {
     float cap = parasitics_->value(capacitor) * parasitics_->couplingCapFactor();
     ParasiticNode *node1 = parasitics_->node1(capacitor);
-    if (!parasitics_->isExternal(node1)) {
-      ts_point *pt = findPt(node1);
+    if (ts_point *pt = findPt(node1)) {
       pt->c += cap;
     }
     ParasiticNode *node2 = parasitics_->node2(capacitor);
-    if (!parasitics_->isExternal(node2)) {
-      ts_point *pt = findPt(node2);
+    if (ts_point *pt = findPt(node2)) {
       pt->c += cap;
     }
   }
