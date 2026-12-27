@@ -251,6 +251,7 @@ Search::Search(StaState *sta) :
                                      this)),
 
   invalid_tns_(makeVertexSet(this)),
+  dirty_endpoints_(makeVertexSet(this)),
   clk_info_set_(new ClkInfoSet(ClkInfoLess(this))),
 
   tags_(new Tag *[tag_capacity_]),
@@ -323,6 +324,9 @@ Search::clear()
   invalid_req_flags_.reset();
   clearInvalidTns();
   invalid_tns_flags_.reset();
+  dirty_endpoints_.clear();
+  dirty_ep_flags_.reset();
+  dirty_endpoints_full_ = true;
   invalid_flags_cap_ = 0;
   required_iter_->clear();
   endpointsInvalid();
@@ -440,6 +444,7 @@ Search::deletePaths()
 
     filtered_arrivals_.clear();
     arrivals_exist_ = false;
+    markAllEndpointsDirty();
   }
 }
 
@@ -774,6 +779,7 @@ Search::ensureInvalidFlagCapacity()
   auto new_arr = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
   auto new_req = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
   auto new_tns = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
+  auto new_dep = std::make_unique<std::atomic<uint8_t>[]>(new_cap);
   for (size_t i = 0; i < invalid_flags_cap_; ++i) {
     new_arr[i].store(invalid_arr_flags_[i].load(std::memory_order_relaxed),
                      std::memory_order_relaxed);
@@ -781,15 +787,19 @@ Search::ensureInvalidFlagCapacity()
                      std::memory_order_relaxed);
     new_tns[i].store(invalid_tns_flags_[i].load(std::memory_order_relaxed),
                      std::memory_order_relaxed);
+    new_dep[i].store(dirty_ep_flags_[i].load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
   }
   for (size_t i = invalid_flags_cap_; i < new_cap; ++i) {
     new_arr[i].store(0, std::memory_order_relaxed);
     new_req[i].store(0, std::memory_order_relaxed);
     new_tns[i].store(0, std::memory_order_relaxed);
+    new_dep[i].store(0, std::memory_order_relaxed);
   }
   invalid_arr_flags_ = std::move(new_arr);
   invalid_req_flags_ = std::move(new_req);
   invalid_tns_flags_ = std::move(new_tns);
+  dirty_ep_flags_ = std::move(new_dep);
   invalid_flags_cap_ = new_cap;
 
   // Migrate any overflow entries that now fit in the flag tables.
@@ -828,6 +838,13 @@ Search::ensureInvalidFlagCapacity()
       const VertexId vid = graph_->id(vertex);
       if (vid < invalid_flags_cap_)
         invalid_tns_flags_[vid].store(1, std::memory_order_relaxed);
+    }
+  }
+  if (!dirty_endpoints_.empty()) {
+    for (Vertex *vertex : dirty_endpoints_) {
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_)
+        dirty_ep_flags_[vid].store(1, std::memory_order_relaxed);
     }
   }
 }
@@ -902,6 +919,16 @@ Search::deleteVertexBefore(Vertex *vertex)
   if (vid < invalid_flags_cap_)
     invalid_tns_flags_[vid].store(0, std::memory_order_relaxed);
   invalid_tns_.erase(vertex);
+  if (track_dirty_endpoints_) {
+    const bool was_ep =
+        !endpoints_initialized_
+        || (vid < endpoint_flags_.size() && endpoint_flags_[vid] != 0);
+    if (vid < invalid_flags_cap_)
+      dirty_ep_flags_[vid].store(0, std::memory_order_relaxed);
+    dirty_endpoints_.erase(vertex);
+    if (was_ep)
+      markAllEndpointsDirty();
+  }
   if (endpoints_initialized_) {
     endpoints_.erase(vertex);
     if (vid < endpoint_flags_.size())
@@ -955,6 +982,7 @@ Search::arrivalsInvalid()
     tns_exists_ = false;
     clearWorstSlack();
     clearInvalidTns();
+    markAllEndpointsDirty();
   }
 }
 
@@ -968,6 +996,7 @@ Search::requiredsInvalid()
   tns_exists_ = false;
   clearWorstSlack();
   clearInvalidTns();
+  markAllEndpointsDirty();
 }
 
 void
@@ -1064,6 +1093,8 @@ Search::requiredInvalid(const Pin *pin)
 void
 Search::requiredInvalid(Vertex *vertex)
 {
+  if (track_dirty_endpoints_ && vertex && isEndpoint(vertex))
+    markDirtyEndpoint(vertex);
   if (requireds_exist_) {
     debugPrint(debug_, "search", 2, "required invalid {}",
                vertex->to_string(this));
@@ -1407,7 +1438,8 @@ ArrivalVisitor::constrainedRequiredsInvalid(Vertex *vertex,
                                             bool is_clk)
 {
   Pin *pin = vertex->pin();
-  if (network_->isLoad(pin) && search_->requiredsExist()) {
+  if (network_->isLoad(pin)
+      && (search_->requiredsExist() || search_->trackDirtyEndpoints())) {
     if (is_clk && network_->isCheckClk(pin)) {
       VertexOutEdgeIterator edge_iter(vertex, graph_);
       while (edge_iter.hasNext()) {
@@ -3459,6 +3491,8 @@ Search::endpointInvalid(Vertex *vertex)
 {
   debugPrint(debug_, "endpoint", 2, "invalid {}", vertex->to_string(this));
   invalid_endpoints_.insert(vertex);
+  if (track_dirty_endpoints_ && vertex)
+    markDirtyEndpoint(vertex);
 }
 
 bool
@@ -3535,6 +3569,7 @@ Search::endpointsInvalid()
   endpoint_flags_.clear();
   endpoints_initialized_ = false;
   invalid_endpoints_.clear();
+  markAllEndpointsDirty();
 }
 
 void
@@ -4002,8 +4037,80 @@ Search::tnsPreamble()
 }
 
 void
+Search::setTrackDirtyEndpoints(bool enable)
+{
+  track_dirty_endpoints_ = enable;
+  markAllEndpointsDirty();
+}
+
+void
+Search::markDirtyEndpoint(Vertex *vertex)
+{
+  if (!track_dirty_endpoints_ || dirty_endpoints_full_ || !vertex || !graph_)
+    return;
+  const VertexId vid = graph_->id(vertex);
+  if (vid < invalid_flags_cap_) {
+    if (dirty_ep_flags_[vid].load(std::memory_order_relaxed) != 0
+        || dirty_ep_flags_[vid].exchange(1, std::memory_order_relaxed) != 0)
+      return;
+  }
+  LockGuard lock(tns_lock_);
+  if (!dirty_endpoints_full_)
+    dirty_endpoints_.insert(vertex);
+  else if (vid < invalid_flags_cap_)
+    dirty_ep_flags_[vid].store(0, std::memory_order_relaxed);
+}
+
+void
+Search::markAllEndpointsDirty()
+{
+  LockGuard lock(tns_lock_);
+  dirty_endpoints_full_ = true;
+  if (graph_ && invalid_flags_cap_ > 0 && !dirty_endpoints_.empty()) {
+    for (Vertex *vertex : dirty_endpoints_) {
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_)
+        dirty_ep_flags_[vid].store(0, std::memory_order_relaxed);
+    }
+  }
+  dirty_endpoints_.clear();
+}
+
+bool
+Search::consumeDirtyEndpoints(VertexSeq &dirty_out)
+{
+  dirty_out.clear();
+  LockGuard lock(tns_lock_);
+  if (dirty_endpoints_full_) {
+    if (graph_ && invalid_flags_cap_ > 0 && !dirty_endpoints_.empty()) {
+      for (Vertex *vertex : dirty_endpoints_) {
+        const VertexId vid = graph_->id(vertex);
+        if (vid < invalid_flags_cap_)
+          dirty_ep_flags_[vid].store(0, std::memory_order_relaxed);
+      }
+    }
+    dirty_endpoints_.clear();
+    dirty_endpoints_full_ = false;
+    return true;
+  }
+  dirty_out.reserve(dirty_endpoints_.size());
+  for (Vertex *vertex : dirty_endpoints_) {
+    if (graph_ && invalid_flags_cap_ > 0) {
+      const VertexId vid = graph_->id(vertex);
+      if (vid < invalid_flags_cap_)
+        dirty_ep_flags_[vid].store(0, std::memory_order_relaxed);
+    }
+    dirty_out.push_back(vertex);
+  }
+  dirty_endpoints_.clear();
+  return false;
+}
+
+void
 Search::tnsInvalid(Vertex *vertex)
 {
+  if (track_dirty_endpoints_ && vertex && isEndpoint(vertex))
+    markDirtyEndpoint(vertex);
   if ((tns_exists_ || worst_slacks_) && isEndpoint(vertex)) {
     const VertexId vid = graph_->id(vertex);
     if (vid < invalid_flags_cap_) {

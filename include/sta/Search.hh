@@ -270,6 +270,13 @@ public:
   void setVertexArrivals(Vertex *vertex,
                          TagGroupBldr *tag_bldr);
   void tnsInvalid(Vertex *vertex);
+  void setTrackDirtyEndpoints(bool enable);
+  [[nodiscard]] bool trackDirtyEndpoints() const { return track_dirty_endpoints_; }
+  void markDirtyEndpoint(Vertex *vertex);
+  void markAllEndpointsDirty();
+  // Drain dirty endpoints accumulated since the previous call.
+  // Returns true if a full endpoint scan is required.
+  bool consumeDirtyEndpoints(VertexSeq &dirty_out);
   [[nodiscard]] bool arrivalsChanged(Vertex *vertex,
                                      TagGroupBldr *tag_bldr);
   BfsFwdIterator *arrivalIterator() const { return arrival_iter_; }
@@ -645,6 +652,7 @@ protected:
   std::unique_ptr<std::atomic<uint8_t>[]> invalid_req_flags_;
   std::atomic<size_t> invalid_req_count_{0};
   std::unique_ptr<std::atomic<uint8_t>[]> invalid_tns_flags_;
+  std::unique_ptr<std::atomic<uint8_t>[]> dirty_ep_flags_;
   size_t invalid_flags_cap_{0};
   alignas(64) std::mutex invalid_requireds_lock_;
   BfsBkwdIterator *required_iter_;
@@ -652,6 +660,9 @@ protected:
   bool tns_exists_{false};
   // Endpoint vertices with slacks that have changed since tns was found.
   VertexSet invalid_tns_;
+  bool track_dirty_endpoints_{false};
+  bool dirty_endpoints_full_{true};
+  VertexSet dirty_endpoints_;
   // Indexed by path_ap->index().
   DelayDblSeq tns_;
   // Indexed by path_ap->index().
