@@ -542,7 +542,8 @@ Sta::clearNonSdc()
 
   // scenes are NOT cleared because they are used to index liberty files.
   for (Mode *mode : modes_) {
-    mode->clkNetwork()->clkPinsInvalid();
+    mode->clkNetwork()->clear();
+    mode->genclks()->clear();
     mode->sim()->clear();
   }
   search_->clear();
@@ -644,7 +645,8 @@ Sta::networkChanged1()
     check_min_periods_->clear();
   clk_skews_->clear();
   for (Mode *mode : modes_) {
-    mode->clkNetwork()->clkPinsInvalid();
+    mode->clkNetwork()->clear();
+    mode->genclks()->clear();
     mode->sim()->clear();
   }
   search_->clear();
@@ -3812,6 +3814,7 @@ Sta::updateGeneratedClks()
             Clock *master_clk = clk->masterClk();
             if (master_clk && master_clk->waveformValid()) {
               clk->generate(master_clk);
+              genclks->insertionDelaysInvalid();
               gen_clk_changed = true;
             }
           }
@@ -4761,11 +4764,14 @@ Sta::connectPinAfter(const Pin *pin)
 void
 Sta::connectDrvrPinAfter(Vertex *vertex)
 {
+  bool touches_clk_tree = vertex->isRegClk() || vertex->hasDownstreamClkPin();
   // Invalidate arrival at fanout vertices.
   VertexOutEdgeIterator edge_iter(vertex, graph_);
   while (edge_iter.hasNext()) {
     Edge *edge = edge_iter.next();
     Vertex *to_vertex = edge->to(graph_);
+    if (to_vertex->isRegClk() || to_vertex->hasDownstreamClkPin())
+      touches_clk_tree = true;
     search_->arrivalInvalid(to_vertex);
     search_->endpointInvalid(to_vertex);
     for (Mode *mode : modes_)
@@ -4775,7 +4781,11 @@ Sta::connectDrvrPinAfter(Vertex *vertex)
   for (Mode *mode : modes_) {
     mode->sdc()->clkHpinDisablesChanged(pin);
     mode->clkNetwork()->connectPinAfter(pin);
+    if (touches_clk_tree)
+      mode->clkNetwork()->clkPinsInvalid();
   }
+  if (touches_clk_tree)
+    search_->downstreamClkPinsInvalid();
   graph_delay_calc_->delayInvalid(vertex);
   search_->requiredInvalid(vertex);
   search_->endpointInvalid(vertex);
@@ -4785,6 +4795,7 @@ Sta::connectDrvrPinAfter(Vertex *vertex)
 void
 Sta::connectLoadPinAfter(Vertex *vertex)
 {
+  const bool touches_clk_tree = vertex->isRegClk() || vertex->hasDownstreamClkPin();
   // Invalidate delays and required at fanin vertices.
   VertexInEdgeIterator edge_iter(vertex, graph_);
   while (edge_iter.hasNext()) {
@@ -4793,6 +4804,7 @@ Sta::connectLoadPinAfter(Vertex *vertex)
       Vertex *from_vertex = edge->from(graph_);
       graph_delay_calc_->delayInvalid(from_vertex);
       search_->requiredInvalid(from_vertex);
+      search_->endpointInvalid(from_vertex);
       levelize_->relevelizeFrom(from_vertex);
       for (Mode *mode : modes_)
         mode->sdc()->clkHpinDisablesChanged(from_vertex->pin());
@@ -4802,7 +4814,11 @@ Sta::connectLoadPinAfter(Vertex *vertex)
   for (Mode *mode : modes_) {
     mode->sdc()->clkHpinDisablesChanged(pin);
     mode->clkNetwork()->connectPinAfter(pin);
+    if (touches_clk_tree)
+      mode->clkNetwork()->clkPinsInvalid();
   }
+  if (touches_clk_tree)
+    search_->downstreamClkPinsInvalid();
   graph_delay_calc_->delayInvalid(vertex);
   search_->arrivalInvalid(vertex);
   search_->endpointInvalid(vertex);
@@ -4825,15 +4841,24 @@ Sta::disconnectPinBefore(const Pin *pin)
   }
 
   if (graph_) {
+    bool touches_clk_tree = false;
     if (network_->isDriver(pin)) {
       Vertex *vertex = graph_->pinDrvrVertex(pin);
       // Delete wire edges from pin.
       if (vertex) {
+        if (vertex->isRegClk() || vertex->hasDownstreamClkPin())
+          touches_clk_tree = true;
+        search_->endpointInvalid(vertex);
         VertexOutEdgeIterator edge_iter(vertex, graph_);
         while (edge_iter.hasNext()) {
           Edge *edge = edge_iter.next();
-          if (edge->role()->isWire())
+          if (edge->role()->isWire()) {
+            Vertex *to_vertex = edge->to(graph_);
+            if (to_vertex->isRegClk() || to_vertex->hasDownstreamClkPin())
+              touches_clk_tree = true;
+            search_->endpointInvalid(to_vertex);
             deleteEdge(edge);
+          }
         }
       }
     }
@@ -4841,11 +4866,19 @@ Sta::disconnectPinBefore(const Pin *pin)
       // Delete wire edges to pin.
       Vertex *vertex = graph_->pinLoadVertex(pin);
       if (vertex) {
+        if (vertex->isRegClk() || vertex->hasDownstreamClkPin())
+          touches_clk_tree = true;
+        search_->endpointInvalid(vertex);
         VertexInEdgeIterator edge_iter(vertex, graph_);
         while (edge_iter.hasNext()) {
           Edge *edge = edge_iter.next();
-          if (edge->role()->isWire())
+          if (edge->role()->isWire()) {
+            Vertex *from_vertex = edge->from(graph_);
+            if (from_vertex->isRegClk() || from_vertex->hasDownstreamClkPin())
+              touches_clk_tree = true;
+            search_->endpointInvalid(from_vertex);
             deleteEdge(edge);
+          }
         }
       }
     }
@@ -4855,12 +4888,24 @@ Sta::disconnectPinBefore(const Pin *pin)
       while (edge_iter.hasNext()) {
         Edge *edge = edge_iter.next();
         if (edge->role()->isWire()) {
+          Vertex *from_vertex = edge->from(graph_);
+          Vertex *to_vertex = edge->to(graph_);
+          if (from_vertex->isRegClk() || from_vertex->hasDownstreamClkPin()
+              || to_vertex->isRegClk() || to_vertex->hasDownstreamClkPin())
+            touches_clk_tree = true;
+          search_->endpointInvalid(from_vertex);
+          search_->endpointInvalid(to_vertex);
           deleteEdge(edge);
-          const Pin *from_pin = edge->from(graph_)->pin();
+          const Pin *from_pin = from_vertex->pin();
           for (Mode *mode : modes_)
             mode->clkNetwork()->disconnectPinBefore(from_pin);
         }
       }
+    }
+    if (touches_clk_tree) {
+      search_->downstreamClkPinsInvalid();
+      for (Mode *mode : modes_)
+        mode->clkNetwork()->clkPinsInvalid();
     }
     clk_skews_->clear();
     power_->powerInvalid();

@@ -894,6 +894,10 @@ void
 Search::deleteVertexBefore(Vertex *vertex)
 {
   const VertexId vid = graph_->id(vertex);
+  if (vertex->isRegClk() || vertex->hasDownstreamClkPin())
+    downstreamClkPinsInvalid();
+  for (const Mode *mode : modes_)
+    mode->genclks()->deleteVertexBefore(vertex);
   if (arrivals_exist_) {
     deletePathsIncr(vertex);
     arrival_iter_->deleteVertexBefore(vertex);
@@ -940,6 +944,8 @@ Search::deleteVertexBefore(Vertex *vertex)
 void
 Search::deleteEdgeBefore(Edge *edge)
 {
+  for (const Mode *mode : modes_)
+    mode->genclks()->deleteEdgeBefore(edge);
   Vertex *from = edge->from(graph_);
   Vertex *to = edge->to(graph_);
   arrivalInvalid(to);
@@ -954,6 +960,10 @@ Search::deleteEdgeBefore(Edge *edge)
 bool
 Search::arrivalsValid()
 {
+  for (const Mode *mode : modes_) {
+    if (mode->genclks()->hasInvalidInsertionDelays())
+      return false;
+  }
   return arrivals_exist_ && !hasInvalidArrivals();
 }
 
@@ -1005,6 +1015,8 @@ Search::arrivalInvalid(Vertex *vertex)
   if (arrivals_exist_) {
     debugPrint(debug_, "search", 2, "arrival invalid {}",
                vertex->to_string(this));
+    for (const Mode *mode : modes_)
+      mode->genclks()->vertexArrivalInvalid(vertex);
     if (!arrival_iter_->inQueue(vertex)) {
       const VertexId vid = graph_->id(vertex);
       if (vid < invalid_flags_cap_) {
@@ -1244,8 +1256,16 @@ Search::findArrivals(Level level)
 void
 Search::findArrivals1(Level level)
 {
-  if (arrivals_seeded_ && !hasInvalidArrivals() && arrival_iter_->empty()
-      && tags_prev_.empty() && tag_groups_prev_.empty()
+  ensureDownstreamClkPins();
+  bool any_genclk_invalid = false;
+  for (const Mode *mode : modes_) {
+    if (mode->genclks()->hasInvalidInsertionDelays()) {
+      any_genclk_invalid = true;
+      break;
+    }
+  }
+  if (arrivals_seeded_ && !any_genclk_invalid && !hasInvalidArrivals()
+      && arrival_iter_->empty() && tags_prev_.empty() && tag_groups_prev_.empty()
       && debug_->statsLevel() == 0 && !debug_->check("search", 1)) {
     arrivals_exist_ = true;
     return;
@@ -1277,6 +1297,10 @@ Search::findArrivalsSeed()
   else {
     arrival_iter_->ensureSize();
     required_iter_->ensureSize();
+    for (const Mode *mode : modes_) {
+      if (mode->genclks()->hasInvalidInsertionDelays())
+        mode->genclks()->refreshInsertionDelays();
+    }
   }
   seedInvalidArrivals();
 }
@@ -1431,41 +1455,73 @@ ArrivalVisitor::seedArrivals(Vertex *vertex)
 }
 
 // When a clock arrival changes, the required time changes for any
-// timing checks, data checks or gated clock enables constrained
-// by the clock pin.
+// timing checks, data checks, output delays or gated clock enables
+// constrained by the clock pin.
 void
 ArrivalVisitor::constrainedRequiredsInvalid(Vertex *vertex,
                                             bool is_clk)
 {
   Pin *pin = vertex->pin();
-  if (network_->isLoad(pin)
-      && (search_->requiredsExist() || search_->trackDirtyEndpoints())) {
-    if (is_clk && network_->isCheckClk(pin)) {
-      VertexOutEdgeIterator edge_iter(vertex, graph_);
-      while (edge_iter.hasNext()) {
-        Edge *edge = edge_iter.next();
-        if (edge->role()->isTimingCheck()) {
-          Vertex *to_vertex = edge->to(graph_);
-          search_->requiredInvalid(to_vertex);
+  if (search_->requiredsExist() || search_->trackDirtyEndpoints()) {
+    if (network_->isLoad(pin)) {
+      if (is_clk && network_->isCheckClk(pin)) {
+        VertexOutEdgeIterator edge_iter(vertex, graph_);
+        while (edge_iter.hasNext()) {
+          Edge *edge = edge_iter.next();
+          if (edge->role()->isTimingCheck()) {
+            Vertex *to_vertex = edge->to(graph_);
+            search_->requiredInvalid(to_vertex);
+          }
+        }
+      }
+      // Data checks (vertex does not need to be a clk).
+      for (const Mode *mode : modes_) {
+        const Sdc *sdc = mode->sdc();
+        DataCheckSet *data_checks = sdc->dataChecksFrom(pin);
+        if (data_checks) {
+          for (DataCheck *data_check : *data_checks) {
+            Pin *to = data_check->to();
+            search_->requiredInvalid(to);
+          }
+        }
+
+        // Gated clocks.
+        if (is_clk && variables_->gatedClkChecksEnabled()) {
+          PinSet enable_pins = search_->gatedClk()->gatedClkEnables(vertex, mode);
+          for (const Pin *enable : enable_pins)
+            search_->requiredInvalid(enable);
         }
       }
     }
-    // Data checks (vertex does not need to be a clk).
+
+    // Output delays with -reference_pin (which may be a driver pin) or targeting a
+    // propagated/generated clock whose arrival shifted at this vertex.
     for (const Mode *mode : modes_) {
       const Sdc *sdc = mode->sdc();
-      DataCheckSet *data_checks = sdc->dataChecksFrom(pin);
-      if (data_checks) {
-        for (DataCheck *data_check : *data_checks) {
-          Pin *to = data_check->to();
-          search_->requiredInvalid(to);
+      if (OutputDelaySet *ref_outputs = sdc->refPinOutputDelays(pin)) {
+        for (OutputDelay *output_delay : *ref_outputs) {
+          for (const Pin *lpin : output_delay->leafPins()) {
+            if (Vertex *out_vertex = graph_->pinLoadVertex(lpin))
+              search_->requiredInvalid(out_vertex);
+          }
         }
       }
-
-      // Gated clocks.
-      if (is_clk && variables_->gatedClkChecksEnabled()) {
-        PinSet enable_pins = search_->gatedClk()->gatedClkEnables(vertex, mode);
-        for (const Pin *enable : enable_pins)
-          search_->requiredInvalid(enable);
+      if (is_clk && sdc->hasClkOutputDelays()) {
+        ClockSet clks = search_->clocks(vertex, mode);
+        for (const Clock *clk : clks) {
+          if (OutputDelaySet *clk_outputs = sdc->clkOutputDelays(clk)) {
+            if (clk->isGenerated()
+                || (clk->isPropagated()
+                    && (pin == clk->defaultPin() || clk->leafPins().contains(pin)))) {
+              for (OutputDelay *output_delay : *clk_outputs) {
+                for (const Pin *lpin : output_delay->leafPins()) {
+                  if (Vertex *out_vertex = graph_->pinLoadVertex(lpin))
+                    search_->requiredInvalid(out_vertex);
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -2325,28 +2381,30 @@ PathVisitor::visitFromPath(const Pin *from_pin,
       if (gclk) {
         Genclks *genclks = mode->genclks();
         VertexSet *fanins = genclks->fanins(gclk);
-        // Note: encountering a latch d->q edge means find the
-        // latch feedback edges, but they are referenced for
-        // other edges in the gen clk fanout.
-        if (role == TimingRole::latchDtoQ())
-          genclks->findLatchFdbkEdges(gclk);
-        EdgeSet &fdbk_edges = genclks->latchFdbkEdges(gclk);
-        if ((role == TimingRole::combinational() || role == TimingRole::wire()
-             || !gclk->combinational())
-            && fanins->contains(to_vertex) && !fdbk_edges.contains(edge)) {
-          arc_delay = search_->deratedDelay(from_vertex, arc, edge, true, min_max,
-                                            dcalc_ap, sdc);
-          DcalcAPIndex dcalc_ap = scene->dcalcAnalysisPtIndex(min_max->opposite());
-          Delay arc_delay_opp = search_->deratedDelay(from_vertex, arc, edge,
-                                                      true, min_max,
-                                                      dcalc_ap,
-                                                      sdc);
-          bool arc_delay_min_max_eq = delayEqual(arc_delay, arc_delay_opp, this);
-          to_tag = search_->thruClkTag(from_path, from_vertex, from_tag, true,
-                                       edge, to_rf, arc_delay_min_max_eq,
-                                       min_max, scene);
-          if (to_tag)
-            to_arrival = delaySum(from_arrival, arc_delay, this);
+        if (fanins) {
+          // Note: encountering a latch d->q edge means find the
+          // latch feedback edges, but they are referenced for
+          // other edges in the gen clk fanout.
+          if (role == TimingRole::latchDtoQ())
+            genclks->findLatchFdbkEdges(gclk);
+          EdgeSet &fdbk_edges = genclks->latchFdbkEdges(gclk);
+          if ((role == TimingRole::combinational() || role == TimingRole::wire()
+               || !gclk->combinational())
+              && fanins->contains(to_vertex) && !fdbk_edges.contains(edge)) {
+            arc_delay = search_->deratedDelay(from_vertex, arc, edge, true, min_max,
+                                              dcalc_ap, sdc);
+            DcalcAPIndex dcalc_ap = scene->dcalcAnalysisPtIndex(min_max->opposite());
+            Delay arc_delay_opp = search_->deratedDelay(from_vertex, arc, edge,
+                                                        true, min_max,
+                                                        dcalc_ap,
+                                                        sdc);
+            bool arc_delay_min_max_eq = delayEqual(arc_delay, arc_delay_opp, this);
+            to_tag = search_->thruClkTag(from_path, from_vertex, from_tag, true,
+                                         edge, to_rf, arc_delay_min_max_eq,
+                                         min_max, scene);
+            if (to_tag)
+              to_arrival = delaySum(from_arrival, arc_delay, this);
+          }
         }
       }
     }
@@ -3407,6 +3465,7 @@ Search::findRequireds()
 void
 Search::findRequireds(Level level)
 {
+  ensureDownstreamClkPins();
   if (requireds_seeded_ && !hasInvalidRequireds() && required_iter_->empty()
       && tags_prev_.empty() && tag_groups_prev_.empty()
       && debug_->statsLevel() == 0 && !debug_->check("search", 1)) {
@@ -3440,6 +3499,7 @@ Search::seedRequireds()
 VertexSet &
 Search::endpoints()
 {
+  ensureDownstreamClkPins();
   auto setEndpointFlag = [&](Vertex *vertex, bool is_end) {
     const VertexId vid = graph_->id(vertex);
     if (is_end) {
@@ -3569,6 +3629,7 @@ Search::endpointsInvalid()
   endpoint_flags_.clear();
   endpoints_initialized_ = false;
   invalid_endpoints_.clear();
+  downstreamClkPinsInvalid();
   markAllEndpointsDirty();
 }
 
@@ -3858,10 +3919,30 @@ RequiredVisitor::visitFromToPath(const Pin *,
 ////////////////////////////////////////////////////////////////
 
 void
+Search::downstreamClkPinsInvalid()
+{
+  found_downstream_clk_pins_ = false;
+}
+
+void
 Search::ensureDownstreamClkPins()
 {
   if (!found_downstream_clk_pins_) {
-    // Use backward BFS from register clk pins to mark upsteam pins
+    const bool track_changes = endpoints_initialized_ || track_dirty_endpoints_ || requireds_exist_;
+    std::vector<uint8_t> prev_flags;
+    if (track_changes)
+      prev_flags.assign(graph_->vertexCount(), 0);
+    VertexIterator clear_iter(graph_);
+    while (clear_iter.hasNext()) {
+      Vertex *vertex = clear_iter.next();
+      if (track_changes) {
+        const VertexId vid = graph_->id(vertex);
+        if (vid < prev_flags.size())
+          prev_flags[vid] = vertex->hasDownstreamClkPin() ? 1 : 0;
+      }
+      vertex->setHasDownstreamClkPin(false);
+    }
+    // Use backward BFS from register clk pins to mark upstream pins
     // as having downstream clk pins.
     ClkTreeSearchPred pred(this);
     BfsBkwdIterator iter(BfsIndex::other, &pred, this);
@@ -3873,8 +3954,42 @@ Search::ensureDownstreamClkPins()
       vertex->setHasDownstreamClkPin(true);
       iter.enqueueAdjacentVertices(vertex);
     }
+    found_downstream_clk_pins_ = true;
+
+    if (track_changes) {
+      VertexIterator diff_iter(graph_);
+      while (diff_iter.hasNext()) {
+        Vertex *vertex = diff_iter.next();
+        const VertexId vid = graph_->id(vertex);
+        const uint8_t old_flag = (vid < prev_flags.size()) ? prev_flags[vid] : 0;
+        const uint8_t new_flag = vertex->hasDownstreamClkPin() ? 1 : 0;
+        if (old_flag != new_flag) {
+          endpointInvalid(vertex);
+          requiredInvalid(vertex);
+          const Pin *pin = vertex->pin();
+          if (pin && !network_->isTopLevelPort(pin)) {
+            if (const Instance *inst = network_->instance(pin)) {
+              InstancePinIterator *pin_iter = network_->pinIterator(inst);
+              while (pin_iter->hasNext()) {
+                const Pin *sib_pin = pin_iter->next();
+                Vertex *v, *bidir;
+                graph_->pinVertices(sib_pin, v, bidir);
+                if (v) {
+                  endpointInvalid(v);
+                  requiredInvalid(v);
+                }
+                if (bidir) {
+                  endpointInvalid(bidir);
+                  requiredInvalid(bidir);
+                }
+              }
+              delete pin_iter;
+            }
+          }
+        }
+      }
+    }
   }
-  found_downstream_clk_pins_ = true;
 }
 
 ////////////////////////////////////////////////////////////////

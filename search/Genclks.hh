@@ -24,7 +24,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <utility>
 #include <vector>
@@ -68,6 +70,12 @@ public:
   ~Genclks() override;
   void clear();
   void ensureInsertionDelays();
+  void refreshInsertionDelays();
+  void insertionDelaysInvalid();
+  bool hasInvalidInsertionDelays() const;
+  void vertexArrivalInvalid(const Vertex *vertex);
+  void deleteVertexBefore(Vertex *vertex);
+  void deleteEdgeBefore(Edge *edge);
   VertexSet *fanins(const Clock *clk);
   void findLatchFdbkEdges(const Clock *clk);
   EdgeSet &latchFdbkEdges(const Clock *clk);
@@ -117,6 +125,8 @@ private:
   FilterPath *makeSrcFilter(Clock *gclk,
                             Sdc *sdc);
   void deleteGenClkInfo();
+  void retireGenClkInfo();
+  void rebuildFaninVertexFlags();
   virtual Tag *makeTag(const Clock *gclk,
                        const Clock *master_clk,
                        const Pin *master_pin,
@@ -144,9 +154,15 @@ private:
 
   const Mode *mode_;
   bool found_insertion_delays_{false};
+  std::atomic<bool> has_genclk_fanins_{false};
+  std::atomic<bool> insertion_delays_invalid_{false};
   GenclkSrcPathMap genclk_src_paths_;
   GenclkInfoMap genclk_info_map_;
+  std::vector<GenclkInfo*> retired_genclk_infos_;
   VertexGenclkSrcPathsMap vertex_src_paths_map_;
+  std::vector<uint8_t> fanin_vertex_flags_;
+  VertexSet stale_src_vertices_;
+  VertexSet *wiped_vertices_{nullptr};
 };
 
 } // namespace sta

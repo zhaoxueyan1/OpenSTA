@@ -36,6 +36,7 @@
 #include "Mode.hh"
 #include "Network.hh"
 #include "Path.hh"
+#include "PortDelay.hh"
 #include "PortDirection.hh"
 #include "Report.hh"
 #include "Scene.hh"
@@ -98,13 +99,15 @@ Genclks::Genclks(const Mode *mode,
                  StaState *sta) :
   StaState(sta),
   mode_(mode),
-  vertex_src_paths_map_(graph_)
+  vertex_src_paths_map_(graph_),
+  stale_src_vertices_(graph_)
 {
 }
 
 Genclks::~Genclks()
 {
   deleteContents(genclk_info_map_);
+  deleteContents(retired_genclk_infos_);
   clearSrcPaths();
 }
 
@@ -112,8 +115,264 @@ void
 Genclks::clear()
 {
   found_insertion_delays_ = false;
+  has_genclk_fanins_.store(false, std::memory_order_release);
+  insertion_delays_invalid_.store(false, std::memory_order_release);
   deleteContents(genclk_info_map_);
+  deleteContents(retired_genclk_infos_);
   clearSrcPaths();
+  fanin_vertex_flags_.clear();
+  stale_src_vertices_.clear();
+}
+
+void
+Genclks::retireGenClkInfo()
+{
+  for (auto &[gclk, info] : genclk_info_map_) {
+    if (info) {
+      info->fanins().clear();
+      info->fdbkEdges().clear();
+      retired_genclk_infos_.push_back(info);
+    }
+  }
+  genclk_info_map_.clear();
+}
+
+void
+Genclks::rebuildFaninVertexFlags()
+{
+  fanin_vertex_flags_.assign(graph_->vertexCount(), 0);
+  bool any_fanin = false;
+  auto markVertex = [&](const Vertex *v) {
+    if (v) {
+      const VertexId vid = graph_->id(v);
+      if (vid >= fanin_vertex_flags_.size())
+        fanin_vertex_flags_.resize(vid + 1, 0);
+      fanin_vertex_flags_[vid] = 1;
+      any_fanin = true;
+    }
+  };
+  for (const auto &[gclk, info] : genclk_info_map_) {
+    if (info) {
+      for (Vertex *v : info->fanins())
+        markVertex(v);
+    }
+    if (gclk) {
+      for (const Pin *pin : gclk->leafPins()) {
+        Vertex *v, *bidir;
+        graph_->pinVertices(pin, v, bidir);
+        markVertex(v);
+        markVertex(bidir);
+      }
+      if (const Pin *src_pin = gclk->srcPin()) {
+        Vertex *v, *bidir;
+        graph_->pinVertices(src_pin, v, bidir);
+        markVertex(v);
+        markVertex(bidir);
+      }
+      if (Clock *master_clk = gclk->masterClk()) {
+        for (const Pin *mpin : master_clk->leafPins()) {
+          Vertex *v, *bidir;
+          graph_->pinVertices(mpin, v, bidir);
+          markVertex(v);
+          markVertex(bidir);
+        }
+      }
+    }
+  }
+  for (const auto &[v, paths] : vertex_src_paths_map_)
+    markVertex(v);
+  has_genclk_fanins_.store(any_fanin, std::memory_order_release);
+}
+
+void
+Genclks::insertionDelaysInvalid()
+{
+  insertion_delays_invalid_.store(true, std::memory_order_release);
+}
+
+bool
+Genclks::hasInvalidInsertionDelays() const
+{
+  return insertion_delays_invalid_.load(std::memory_order_acquire);
+}
+
+void
+Genclks::vertexArrivalInvalid(const Vertex *vertex)
+{
+  if (!has_genclk_fanins_.load(std::memory_order_acquire) || vertex == nullptr)
+    return;
+  const VertexId vid = graph_->id(vertex);
+  if (vid < fanin_vertex_flags_.size() && fanin_vertex_flags_[vid] != 0)
+    insertion_delays_invalid_.store(true, std::memory_order_release);
+}
+
+void
+Genclks::deleteVertexBefore(Vertex *vertex)
+{
+  if (vertex == nullptr)
+    return;
+  stale_src_vertices_.erase(vertex);
+  const VertexId vid = graph_->id(vertex);
+  bool referenced =
+      (vid < fanin_vertex_flags_.size() && fanin_vertex_flags_[vid] != 0)
+      || vertex_src_paths_map_.contains(vertex);
+  if (!referenced) {
+    for (const auto &[gclk, info] : genclk_info_map_) {
+      if (info && info->fanins().contains(vertex)) {
+        referenced = true;
+        break;
+      }
+    }
+  }
+  if (referenced) {
+    for (const auto &[v, paths] : vertex_src_paths_map_) {
+      if (v && v != vertex)
+        stale_src_vertices_.insert(v);
+    }
+    for (const auto &[gclk, info] : genclk_info_map_) {
+      if (info) {
+        for (Vertex *v : info->fanins()) {
+          if (v && v != vertex)
+            stale_src_vertices_.insert(v);
+        }
+      }
+    }
+    retireGenClkInfo();
+    clearSrcPaths();
+    has_genclk_fanins_.store(false, std::memory_order_release);
+    fanin_vertex_flags_.clear();
+    found_insertion_delays_ = false;
+    insertion_delays_invalid_.store(true, std::memory_order_release);
+  }
+}
+
+void
+Genclks::deleteEdgeBefore(Edge *edge)
+{
+  if (edge == nullptr)
+    return;
+  for (auto &[gclk, info] : genclk_info_map_) {
+    if (info && info->fdbkEdges().erase(edge) > 0) {
+      info->setFoundLatchFdbkEdges(false);
+      insertion_delays_invalid_.store(true, std::memory_order_release);
+    }
+  }
+}
+
+void
+Genclks::refreshInsertionDelays()
+{
+  VertexSet reseed_verts = makeVertexSet(this);
+  auto addPinVertices = [&](const Pin *pin) {
+    if (pin) {
+      Vertex *v, *bidir;
+      graph_->pinVertices(pin, v, bidir);
+      if (v)
+        reseed_verts.insert(v);
+      if (bidir)
+        reseed_verts.insert(bidir);
+    }
+  };
+  for (Vertex *v : stale_src_vertices_)
+    reseed_verts.insert(v);
+  stale_src_vertices_.clear();
+  for (const auto &[v, paths] : vertex_src_paths_map_) {
+    if (v)
+      reseed_verts.insert(v);
+  }
+  for (const auto &[gclk, info] : genclk_info_map_) {
+    if (info) {
+      for (Vertex *v : info->fanins()) {
+        if (v)
+          reseed_verts.insert(v);
+      }
+    }
+  }
+  Sdc *sdc = mode_->sdc();
+  ClockSeq gclks;
+  for (Clock *clk : sdc->clocks()) {
+    if (clk->isGenerated()) {
+      gclks.push_back(clk);
+      for (const Pin *pin : clk->leafPins())
+        addPinVertices(pin);
+      if (Clock *master_clk = clk->masterClk()) {
+        for (const Pin *mpin : master_clk->leafPins())
+          addPinVertices(mpin);
+      }
+    }
+  }
+
+  retireGenClkInfo();
+  clearSrcPaths();
+  has_genclk_fanins_.store(false, std::memory_order_release);
+  fanin_vertex_flags_.clear();
+  found_insertion_delays_ = false;
+
+  wiped_vertices_ = &reseed_verts;
+  ensureInsertionDelays();
+  wiped_vertices_ = nullptr;
+
+  for (Clock *clk : gclks) {
+    for (const Pin *pin : clk->leafPins())
+      addPinVertices(pin);
+    if (Clock *master_clk = clk->masterClk()) {
+      for (const Pin *mpin : master_clk->leafPins()) {
+        addPinVertices(mpin);
+        // Clear temporary genclk source-filter tags written to master clock pins
+        // by seedSrcPins so ArrivalVisitor cleanly restores regular clock tags.
+        Vertex *v, *bidir;
+        graph_->pinVertices(mpin, v, bidir);
+        if (v)
+          search_->deletePaths(v);
+        if (bidir)
+          search_->deletePaths(bidir);
+      }
+    }
+  }
+  for (const auto &[v, paths] : vertex_src_paths_map_) {
+    if (v)
+      reseed_verts.insert(v);
+  }
+  for (const auto &[gclk, info] : genclk_info_map_) {
+    if (info) {
+      for (Vertex *v : info->fanins()) {
+        if (v)
+          reseed_verts.insert(v);
+      }
+    }
+  }
+
+  // Clear invalid flag BEFORE re-enqueuing reseed vertices so arrivalInvalid()
+  // does not immediately re-trip insertion_delays_invalid_.
+  insertion_delays_invalid_.store(false, std::memory_order_release);
+
+  for (Vertex *v : reseed_verts) {
+    search_->arrivalInvalid(v);
+    search_->requiredInvalid(v);
+  }
+  // Invalidate input and output delays referencing generated clocks whose
+  // insertion delay or source path may have shifted.
+  if (!gclks.empty()) {
+    for (InputDelay *input_delay : sdc->inputDelays()) {
+      const Clock *iclk = input_delay->clock();
+      if (iclk && iclk->isGenerated()) {
+        for (const Pin *lpin : input_delay->leafPins())
+          search_->arrivalInvalid(lpin);
+      }
+    }
+    for (Clock *gclk : gclks) {
+      if (OutputDelaySet *clk_outputs = sdc->clkOutputDelays(gclk)) {
+        for (OutputDelay *output_delay : *clk_outputs) {
+          for (const Pin *lpin : output_delay->leafPins()) {
+            if (Vertex *ov = graph_->pinLoadVertex(lpin))
+              search_->requiredInvalid(ov);
+          }
+        }
+      }
+    }
+  }
+  // Reset again in case reseed arrivalInvalid() touched fanin vertices.
+  insertion_delays_invalid_.store(false, std::memory_order_release);
 }
 
 VertexSet *
@@ -205,6 +464,8 @@ Genclks::ensureInsertionDelays()
         recordSrcPaths(gclk);
       }
     }
+    rebuildFaninVertexFlags();
+    insertion_delays_invalid_.store(false, std::memory_order_release);
     stats.report("Find generated clk insertion delays");
     found_insertion_delays_ = true;
   }
@@ -893,6 +1154,8 @@ Genclks::deleteGenclkSrcPaths(Clock *gclk)
   GenClkArrivalSearchPred eval_pred(gclk, this);
   while (insert_iter.hasNext()) {
     Vertex *vertex = insert_iter.next();
+    if (wiped_vertices_)
+      wiped_vertices_->insert(vertex);
     search_->deletePaths(vertex);
     insert_iter.enqueueAdjacentVertices(vertex, &srch_pred, mode_);
   }

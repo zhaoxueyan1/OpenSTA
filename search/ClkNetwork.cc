@@ -68,13 +68,43 @@ ClkNetwork::clkPinsInvalid()
 {
   debugPrint(debug_, "clk_network", 1, "clk network invalid");
   clk_pins_valid_ = false;
+  if (search_)
+    search_->downstreamClkPinsInvalid();
 }
 
 void
 ClkNetwork::deletePinBefore(const Pin *pin)
 {
-  if (isClock(pin))
+  if (isClock(pin)) {
+    pin_clks_map_.erase(pin);
+    pin_ideal_clks_map_.erase(pin);
+    for (auto &[clk, clk_pins] : clk_pins_map_) {
+      if (clk_pins)
+        clk_pins->erase(pin);
+    }
+    if (search_ && graph_ && !network_->isTopLevelPort(pin)) {
+      if (const Instance *inst = network_->instance(pin)) {
+        InstancePinIterator *pin_iter = network_->pinIterator(inst);
+        while (pin_iter->hasNext()) {
+          const Pin *sib_pin = pin_iter->next();
+          if (sib_pin != pin) {
+            Vertex *v, *bidir;
+            graph_->pinVertices(sib_pin, v, bidir);
+            if (v) {
+              search_->endpointInvalid(v);
+              search_->requiredInvalid(v);
+            }
+            if (bidir) {
+              search_->endpointInvalid(bidir);
+              search_->requiredInvalid(bidir);
+            }
+          }
+        }
+        delete pin_iter;
+      }
+    }
     clkPinsInvalid();
+  }
 }
 
 void
@@ -87,7 +117,10 @@ ClkNetwork::disconnectPinBefore(const Pin *pin)
 void
 ClkNetwork::connectPinAfter(const Pin *pin)
 {
-  if (network_->isRegClkPin(pin))
+  const Net *net = network_->net(pin);
+  if (network_->isRegClkPin(pin)
+      || isClock(pin)
+      || (net && isClock(net)))
     clkPinsInvalid();
 }
 
@@ -115,10 +148,57 @@ void
 ClkNetwork::findClkPins()
 {
   debugPrint(debug_, "clk_network", 1, "find clk network");
+  PinSet prev_clk_pins(network_);
+  const bool track_changes =
+      (version_ > 0 && !pin_clks_map_.empty() && graph_ != nullptr && search_ != nullptr);
+  if (track_changes) {
+    for (const auto &[pin, clks] : pin_clks_map_)
+      prev_clk_pins.insert(pin);
+  }
   clear();
   findClkPins(false, pin_clks_map_);
   findClkPins(true, pin_ideal_clks_map_);
   clk_pins_valid_ = true;
+  ++version_;
+  if (track_changes) {
+    auto invalidatePinVertex = [&](const Pin *p) {
+      if (!p || network_->isHierarchical(p))
+        return;
+      Vertex *v = nullptr;
+      Vertex *bidir = nullptr;
+      graph_->pinVertices(p, v, bidir);
+      if (v) {
+        search_->endpointInvalid(v);
+        search_->requiredInvalid(v);
+      }
+      if (bidir) {
+        search_->endpointInvalid(bidir);
+        search_->requiredInvalid(bidir);
+      }
+    };
+    auto invalidateInstEndpoints = [&](const Pin *pin) {
+      if (!pin || network_->isHierarchical(pin))
+        return;
+      if (!network_->isTopLevelPort(pin)) {
+        if (const Instance *inst = network_->instance(pin)) {
+          InstancePinIterator *pin_iter = network_->pinIterator(inst);
+          while (pin_iter->hasNext())
+            invalidatePinVertex(pin_iter->next());
+          delete pin_iter;
+          return;
+        }
+      }
+      invalidatePinVertex(pin);
+    };
+    for (const Pin *pin : prev_clk_pins) {
+      if (!pin_clks_map_.contains(pin))
+        invalidateInstEndpoints(pin);
+    }
+    for (const auto &[pin, clks] : pin_clks_map_) {
+      if (!prev_clk_pins.contains(pin))
+        invalidateInstEndpoints(pin);
+    }
+  }
 }
 
 void

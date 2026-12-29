@@ -294,6 +294,7 @@ Sdc::deleteConstraints()
   deleteContents(output_delay_pin_map_);
   deleteContents(output_delay_ref_pin_map_);
   deleteContents(output_delay_leaf_pin_map_);
+  deleteContents(output_delay_clk_map_);
 
   deleteContents(clk_hpin_disables_);
   clk_hpin_disables_valid_ = false;
@@ -2847,6 +2848,7 @@ Sdc::swapPortDelays(Sdc *sdc1,
   std::swap(sdc1->output_delay_pin_map_, sdc2->output_delay_pin_map_);
   std::swap(sdc1->output_delay_ref_pin_map_, sdc2->output_delay_ref_pin_map_);
   std::swap(sdc1->output_delay_leaf_pin_map_, sdc2->output_delay_leaf_pin_map_);
+  std::swap(sdc1->output_delay_clk_map_, sdc2->output_delay_clk_map_);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -2877,6 +2879,12 @@ Sdc::setOutputDelay(const Pin *pin,
     delays->setValue(rf, min_max, delay);
   }
 
+  const Pin *old_ref_pin = output_delay->refPin();
+  if (old_ref_pin && old_ref_pin != ref_pin) {
+    OutputDelaySet *old_ref_outputs = findKey(output_delay_ref_pin_map_, old_ref_pin);
+    if (old_ref_outputs)
+      old_ref_outputs->erase(output_delay);
+  }
   if (ref_pin) {
     OutputDelaySet *ref_outputs = findKey(output_delay_ref_pin_map_, ref_pin);
     if (ref_outputs == nullptr) {
@@ -2926,6 +2934,15 @@ Sdc::makeOutputDelay(const Pin *pin,
     }
     leaf_outputs->insert(output_delay);
   }
+  if (clk_edge && clk_edge->clock()) {
+    const Clock *clk = clk_edge->clock();
+    OutputDelaySet *clk_outputs = findKey(output_delay_clk_map_, clk);
+    if (clk_outputs == nullptr) {
+      clk_outputs = new OutputDelaySet;
+      output_delay_clk_map_[clk] = clk_outputs;
+    }
+    clk_outputs->insert(output_delay);
+  }
   return output_delay;
 }
 
@@ -2966,6 +2983,18 @@ Sdc::outputDelaysLeafPin(const Pin *leaf_pin) const
   return findKey(output_delay_leaf_pin_map_, leaf_pin);
 }
 
+OutputDelaySet *
+Sdc::refPinOutputDelays(const Pin *ref_pin) const
+{
+  return findKey(output_delay_ref_pin_map_, ref_pin);
+}
+
+OutputDelaySet *
+Sdc::clkOutputDelays(const Clock *clk) const
+{
+  return findKey(output_delay_clk_map_, clk);
+}
+
 bool
 Sdc::hasOutputDelay(const Pin *leaf_pin) const
 {
@@ -2998,6 +3027,28 @@ Sdc::deleteOutputDelay(OutputDelay *output_delay)
   for (const Pin *lpin : output_delay->leafPins()) {
     OutputDelaySet *outputs = output_delay_leaf_pin_map_[lpin];
     outputs->erase(output_delay);
+  }
+
+  if (const Pin *ref_pin = output_delay->refPin()) {
+    auto ref_itr = output_delay_ref_pin_map_.find(ref_pin);
+    if (ref_itr != output_delay_ref_pin_map_.end()) {
+      ref_itr->second->erase(output_delay);
+      if (ref_itr->second->empty()) {
+        delete ref_itr->second;
+        output_delay_ref_pin_map_.erase(ref_itr);
+      }
+    }
+  }
+
+  if (const Clock *clk = output_delay->clock()) {
+    auto clk_itr = output_delay_clk_map_.find(clk);
+    if (clk_itr != output_delay_clk_map_.end()) {
+      clk_itr->second->erase(output_delay);
+      if (clk_itr->second->empty()) {
+        delete clk_itr->second;
+        output_delay_clk_map_.erase(clk_itr);
+      }
+    }
   }
 
   delete output_delay;

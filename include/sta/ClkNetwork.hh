@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 
 #include "GraphClass.hh"
@@ -58,6 +59,7 @@ public:
   const ClockSet *idealClocks(const Pin *pin) const;
   const PinSet *pins(const Clock *clk);
   void clkPinsInvalid();
+  uint64_t version() const { return version_; }
   float idealClkSlew(const Pin *pin,
                      const RiseFall *rf,
                      const MinMax *min_max) const;
@@ -76,6 +78,7 @@ private:
                    PinClksMap &pin_clks_map);
 
   bool clk_pins_valid_{false};
+  uint64_t version_{0};
   // pin -> clks
   PinClksMap pin_clks_map_;
   // pin -> ideal clks

@@ -374,6 +374,7 @@ public:
                         const Mode *mode,
                         TagGroupBldr *tag_bldr);
   void ensureDownstreamClkPins();
+  void downstreamClkPinsInvalid();
   [[nodiscard]] bool matchesFilter(Path *path,
                                    const ClockEdge *to_clk_edge);
   CheckCrpr *checkCrpr() { return check_crpr_; }

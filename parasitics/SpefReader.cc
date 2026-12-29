@@ -410,7 +410,7 @@ SpefReader::dspfBegin(Net *net,
 {
   if (net) {
     if (network_->isTopInstance(instance_)) {
-      parasitics_->deleteReducedParasitics(net);
+      parasitics_->deleteParasitics(net);
       parasitic_ = parasitics_->makeParasiticNetwork(net, pin_cap_included_);
     }
     else {

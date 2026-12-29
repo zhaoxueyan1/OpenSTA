@@ -137,6 +137,7 @@ using InputDelaySet = std::set<InputDelay*>;
 using InputDelaysPinMap = std::map<const Pin*, InputDelaySet*, PinIdLess>;
 using OutputDelaySet = std::set<OutputDelay*>;
 using OutputDelaysPinMap = std::map<const Pin*, OutputDelaySet*, PinIdLess>;
+using OutputDelaysClkMap = std::map<const Clock*, OutputDelaySet*>;
 using PinExceptionsMap = std::unordered_map<const Pin*, ExceptionPathSet>;
 using ClockExceptionsMap = std::unordered_map<const Clock*, ExceptionPathSet>;
 using InstanceExceptionsMap = std::unordered_map<const Instance*,ExceptionPathSet>;
@@ -931,6 +932,9 @@ public:
   const OutputDelaysPinMap &outputDelaysPinMap() const { return output_delay_pin_map_; }
   // Output delays on leaf_pin.
   OutputDelaySet *outputDelaysLeafPin(const Pin *leaf_pin) const;
+  OutputDelaySet *refPinOutputDelays(const Pin *ref_pin) const;
+  OutputDelaySet *clkOutputDelays(const Clock *clk) const;
+  [[nodiscard]] bool hasClkOutputDelays() const { return !output_delay_clk_map_.empty(); }
   [[nodiscard]] bool hasOutputDelay(const Pin *leaf_pin) const;
 
   const PortExtCap *portExtCap(const Port *port) const;
@@ -1375,6 +1379,7 @@ protected:
   OutputDelaysPinMap output_delay_ref_pin_map_;
   // Output delays on hierarchical pins are indexed by the load pins.
   OutputDelaysPinMap output_delay_leaf_pin_map_;
+  OutputDelaysClkMap output_delay_clk_map_;
 
   PortSlewLimitMap port_slew_limit_map_;
   CellSlewLimitMap cell_slew_limit_map_;

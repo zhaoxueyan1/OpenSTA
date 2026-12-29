@@ -903,7 +903,30 @@ ConcreteParasitics::deleteReducedParasitics(const Pin *pin)
 void
 ConcreteParasitics::deleteDrvrReducedParasitics(const Pin *drvr_pin)
 {
-  deleteParasitics(drvr_pin);
+  if (findParasiticNetwork(drvr_pin) == nullptr)
+    return;
+  auto &shard = drvr_shards_[ptrShard(drvr_pin)];
+  std::unique_lock<std::shared_mutex> lock(shard.lock);
+  auto itr = shard.map.find(drvr_pin);
+  if (itr != shard.map.end()) {
+    MinMaxRiseFallParasitics &parasitics = itr->second;
+    bool any_remaining = false;
+    for (size_t i = 0; i < min_max_rise_fall_count; i++) {
+      if (parasitics[i]) {
+        if (parasitics[i]->isReducedParasiticNetwork()) {
+          delete parasitics[i];
+          parasitics[i] = nullptr;
+        }
+        else {
+          any_remaining = true;
+        }
+      }
+    }
+    if (!any_remaining) {
+      shard.map.erase(itr);
+      drvr_parasitic_count_.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
 }
 
 ////////////////////////////////////////////////////////////////
