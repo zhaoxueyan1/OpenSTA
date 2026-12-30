@@ -2577,4 +2577,88 @@ TEST_F(DesignParasiticsTest, ReduceToPiElmoreWithNetwork) {
   EXPECT_TRUE(success);
 }
 
+// Verify iterative heap-stack reduction handles a 350,000-node deep RC chain
+// without exhausting the default 8MB call stack, for both Pi-Elmore and
+// Pi-Pole-Residue2 reductions.
+TEST_F(DesignParasiticsTest, ReduceDeepChain350kNoStackOverflow) {
+  ASSERT_TRUE(design_loaded_);
+  Scene *corner = sta_->cmdScene();
+  const MinMax *mm = MinMax::max();
+  Parasitics *parasitics = corner->parasitics(mm);
+  ASSERT_NE(parasitics, nullptr);
+  Network *network = sta_->network();
+  Instance *top = network->topInstance();
+
+  Instance *u1 = network->findChild(top, "u1");
+  ASSERT_NE(u1, nullptr);
+  Pin *drvr_pin = network->findPin(u1, "Y");
+  ASSERT_NE(drvr_pin, nullptr);
+  const Net *net = network->net(drvr_pin);
+  ASSERT_NE(net, nullptr);
+
+  const Pin *load_pin = nullptr;
+  auto *pin_iter = network->connectedPinIterator(net);
+  while (pin_iter->hasNext()) {
+    const Pin *p = pin_iter->next();
+    if (p != drvr_pin && network->isLoad(p)) {
+      load_pin = p;
+      break;
+    }
+  }
+  delete pin_iter;
+  ASSERT_NE(load_pin, nullptr);
+
+  constexpr int kChainDepth = 350000;
+  constexpr float kSegRes = 1e-3f;   // 1 mOhm per segment -> 350 Ohm total
+  constexpr float kNodeCap = 1e-18f; // 1e-18 F per node -> 0.35 pF total
+
+  Parasitic *pnet = parasitics->makeParasiticNetwork(net, /*includes_pin_caps=*/true);
+  ASSERT_NE(pnet, nullptr);
+
+  ParasiticNode *prev = parasitics->ensureParasiticNode(pnet, drvr_pin, network);
+  ASSERT_NE(prev, nullptr);
+  for (int i = 1; i < kChainDepth; ++i) {
+    ParasiticNode *cur = parasitics->ensureParasiticNode(pnet, net, i, network);
+    parasitics->incrCap(cur, kNodeCap);
+    parasitics->makeResistor(pnet, i, kSegRes, prev, cur);
+    prev = cur;
+  }
+  ParasiticNode *load_node = parasitics->ensureParasiticNode(pnet, load_pin, network);
+  ASSERT_NE(load_node, nullptr);
+  parasitics->incrCap(load_node, kNodeCap);
+  parasitics->makeResistor(pnet, kChainDepth, kSegRes, prev, load_node);
+
+  const double expected_total_cap =
+    static_cast<double>(kChainDepth) * static_cast<double>(kNodeCap);
+  const double expected_elmore =
+    static_cast<double>(kSegRes) * static_cast<double>(kNodeCap)
+    * (static_cast<double>(kChainDepth) * static_cast<double>(kChainDepth + 1) * 0.5);
+
+  // 1) Pi-Elmore reduction on 350k-node chain.
+  Parasitic *pi_elmore = reduceToPiElmore(
+    pnet, drvr_pin, RiseFall::rise(), 1.0f, corner, mm, sta_);
+  ASSERT_NE(pi_elmore, nullptr);
+  float c2 = 0.0f, rpi = 0.0f, c1 = 0.0f;
+  parasitics->piModel(pi_elmore, c2, rpi, c1);
+  EXPECT_NEAR(static_cast<double>(c1) + static_cast<double>(c2),
+              expected_total_cap, expected_total_cap * 1e-3);
+  EXPECT_GT(rpi, 0.0f);
+  float elmore = 0.0f;
+  bool exists = false;
+  parasitics->findElmore(pi_elmore, load_pin, elmore, exists);
+  ASSERT_TRUE(exists);
+  EXPECT_NEAR(static_cast<double>(elmore), expected_elmore, expected_elmore * 1e-3);
+
+  // 2) Pi-Pole-Residue2 reduction on the same 350k-node chain.
+  Parasitic *pi_pr = reduceToPiPoleResidue2(
+    pnet, drvr_pin, RiseFall::rise(), 1.0f, corner, mm, sta_);
+  ASSERT_NE(pi_pr, nullptr);
+  float pr_c2 = 0.0f, pr_rpi = 0.0f, pr_c1 = 0.0f;
+  parasitics->piModel(pi_pr, pr_c2, pr_rpi, pr_c1);
+  EXPECT_NEAR(static_cast<double>(pr_c1) + static_cast<double>(pr_c2),
+              expected_total_cap, expected_total_cap * 1e-3);
+  EXPECT_GT(pr_rpi, 0.0f);
+  EXPECT_NE(parasitics->findPoleResidue(pi_pr, load_pin), nullptr);
+}
+
 } // namespace sta

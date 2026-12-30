@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "Debug.hh"
 #include "Error.hh"
@@ -168,7 +169,8 @@ ReduceToPi::reduceToPi(const Parasitic *parasitic_network,
              c2, rpi, c1, max_resistance);
 }
 
-// Find admittance moments.
+// Find admittance moments using an explicit heap stack to avoid recursion
+// stack overflow on deep RC chains.
 void
 ReduceToPi::reducePiDfs(const Pin *drvr_pin,
                         ParasiticNode *node,
@@ -180,59 +182,115 @@ ReduceToPi::reducePiDfs(const Pin *drvr_pin,
                         double &dwn_cap,
                         double &max_resistance)
 {
-  double coupling_cap = 0.0;
-  if (!capacitor_map_.empty()) {
-    auto cap_it = capacitor_map_.find(node);
-    if (cap_it != capacitor_map_.end()) {
-      for (ParasiticCapacitor *capacitor : cap_it->second)
-        coupling_cap += parasitics_->value(capacitor);
+  (void)drvr_pin;
+  using ResistorSeq = ParasiticNodeResistorMap::mapped_type;
+  struct PiFrame
+  {
+    ParasiticNode *node;
+    ParasiticResistor *from_res;
+    double parent_r;
+    double src_resistance;
+    const ResistorSeq *resistors;
+    size_t next_idx;
+    double y1;
+    double y2;
+    double y3;
+    double dwn_cap;
+  };
+
+  auto makeFrame = [&](ParasiticNode *n,
+                       ParasiticResistor *fres,
+                       double parent_r,
+                       double src_r) -> PiFrame {
+    double coupling_cap = 0.0;
+    if (!capacitor_map_.empty()) {
+      auto cap_it = capacitor_map_.find(n);
+      if (cap_it != capacitor_map_.end()) {
+        for (ParasiticCapacitor *capacitor : cap_it->second)
+          coupling_cap += parasitics_->value(capacitor);
+      }
     }
-  }
 
-  dwn_cap = parasitics_->nodeGndCap(node)
-    + coupling_cap * coupling_cap_multiplier_
-    + pinCapacitance(node);
-  y1 = dwn_cap;
-  y2 = y3 = 0.0;
-  max_resistance = std::max(max_resistance, src_resistance);
+    double dc = parasitics_->nodeGndCap(n)
+      + coupling_cap * coupling_cap_multiplier_
+      + pinCapacitance(n);
+    max_resistance = std::max(max_resistance, src_r);
+    visit(n);
+    auto res_it = resistor_map_.find(n);
+    const ResistorSeq *res_seq =
+      (res_it != resistor_map_.end()) ? &res_it->second : nullptr;
+    return PiFrame{n, fres, parent_r, src_r, res_seq, 0, dc, 0.0, 0.0, dc};
+  };
 
-  visit(node);
-  auto res_it = resistor_map_.find(node);
-  if (res_it != resistor_map_.end()) {
-    for (ParasiticResistor *resistor : res_it->second) {
-    if (!isLoopResistor(resistor)) {
-      ParasiticNode *onode = parasitics_->otherNode(resistor, node);
-      // One commercial extractor creates resistors with identical from/to nodes.
-      if (onode != node
-          && resistor != from_res) {
-        if (isVisited(onode)) {
-          // Resistor loop.
-          debugPrint(debug_, "parasitic_reduce", 2, " loop detected thru resistor {}",
-                     parasitics_->id(resistor));
-          markLoopResistor(resistor);
-        }
-        else {
-          double r = parasitics_->value(resistor);
-          double yd1, yd2, yd3, dcap;
-          reducePiDfs(drvr_pin, onode, resistor, src_resistance + r,
-                      yd1, yd2, yd3, dcap, max_resistance);
-          // Rule 3.  Upstream traversal of a series resistor.
-          // Rule 4.  Parallel admittances add.
-          y1 += yd1;
-          y2 += yd2 - r * yd1 * yd1;
-          y3 += yd3 - 2 * r * yd1 * yd2 + r * r * yd1 * yd1 * yd1;
-          dwn_cap += dcap;
+  std::vector<PiFrame> stack;
+  stack.reserve(std::min<size_t>(resistor_map_.size() + 1, 64));
+  stack.push_back(makeFrame(node, from_res, 0.0, src_resistance));
+
+  while (!stack.empty()) {
+    PiFrame &frame = stack.back();
+    bool pushed = false;
+    if (frame.resistors != nullptr) {
+      const size_t nres = frame.resistors->size();
+      while (frame.next_idx < nres) {
+        ParasiticResistor *resistor = (*frame.resistors)[frame.next_idx++];
+        if (!isLoopResistor(resistor)) {
+          ParasiticNode *onode = parasitics_->otherNode(resistor, frame.node);
+          // Skip self-loop resistors with identical from/to nodes.
+          if (onode != frame.node && resistor != frame.from_res) {
+            if (isVisited(onode)) {
+              // Resistor loop.
+              debugPrint(debug_, "parasitic_reduce", 2,
+                         " loop detected thru resistor {}",
+                         parasitics_->id(resistor));
+              markLoopResistor(resistor);
+            }
+            else {
+              double r = parasitics_->value(resistor);
+              double child_src_r = frame.src_resistance + r;
+              stack.push_back(makeFrame(onode, resistor, r, child_src_r));
+              pushed = true;
+              break;
+            }
+          }
         }
       }
     }
-  }
-  }
+    if (pushed)
+      continue;
 
-  setDownstreamCap(node, dwn_cap);
-  leave(node);
-  debugPrint(debug_, "parasitic_reduce", 3,
-             " node {} y1={:.3g} y2={:.3g} y3={:.3g} cap={:.3g}",
-             parasitics_->name(node), y1, y2, y3, dwn_cap);
+    PiFrame finished = stack.back();
+    stack.pop_back();
+    setDownstreamCap(finished.node, finished.dwn_cap);
+    leave(finished.node);
+    debugPrint(debug_, "parasitic_reduce", 3,
+               " node {} y1={:.3g} y2={:.3g} y3={:.3g} cap={:.3g}",
+               parasitics_->name(finished.node),
+               finished.y1,
+               finished.y2,
+               finished.y3,
+               finished.dwn_cap);
+
+    if (stack.empty()) {
+      y1 = finished.y1;
+      y2 = finished.y2;
+      y3 = finished.y3;
+      dwn_cap = finished.dwn_cap;
+    }
+    else {
+      PiFrame &parent = stack.back();
+      const double r = finished.parent_r;
+      const double yd1 = finished.y1;
+      const double yd2 = finished.y2;
+      const double yd3 = finished.y3;
+      const double dcap = finished.dwn_cap;
+      // Rule 3.  Upstream traversal of a series resistor.
+      // Rule 4.  Parallel admittances add.
+      parent.y1 += yd1;
+      parent.y2 += yd2 - r * yd1 * yd1;
+      parent.y3 += yd3 - 2 * r * yd1 * yd2 + r * r * yd1 * yd1 * yd1;
+      parent.dwn_cap += dcap;
+    }
+  }
 }
 
 float
@@ -429,7 +487,7 @@ ReduceToPiElmore::makePiElmore(const Parasitic *parasitic_network,
 }
 
 // Find elmore delays on 2nd DFS search using downstream capacitances
-// set by reducePiDfs.
+// set by reducePiDfs (explicit heap stack).
 void
 ReduceToPiElmore::reduceElmoreDfs(const Pin *drvr_pin,
                                   ParasiticNode *node,
@@ -437,30 +495,64 @@ ReduceToPiElmore::reduceElmoreDfs(const Pin *drvr_pin,
                                   double elmore,
                                   Parasitic *pi_elmore)
 {
-  const Pin *pin = parasitics_->pin(node);
-  if (from_res && pin) {
-    if (network_->isLoad(pin)) {
-      debugPrint(debug_, "parasitic_reduce", 2, " Load {} elmore={:.3g}",
-                 network_->pathName(pin),
-                 elmore);
-      parasitics_->setElmore(pi_elmore, pin, elmore);
-    }
-  }
-  visit(node);
-  auto res_it = resistor_map_.find(node);
-  if (res_it != resistor_map_.end()) {
-    for (ParasiticResistor *resistor : res_it->second) {
-      ParasiticNode *onode = parasitics_->otherNode(resistor, node);
-      if (resistor != from_res
-          && !isVisited(onode)
-          && !isLoopResistor(resistor)) {
-        float r = parasitics_->value(resistor);
-        double onode_elmore = elmore + r * downstreamCap(onode);
-        reduceElmoreDfs(drvr_pin, onode, resistor, onode_elmore, pi_elmore);
+  (void)drvr_pin;
+  using ResistorSeq = ParasiticNodeResistorMap::mapped_type;
+  struct ElmoreFrame
+  {
+    ParasiticNode *node;
+    ParasiticResistor *from_res;
+    double elmore;
+    const ResistorSeq *resistors;
+    size_t next_idx;
+  };
+
+  auto makeFrame = [&](ParasiticNode *n,
+                       ParasiticResistor *fres,
+                       double el) -> ElmoreFrame {
+    const Pin *pin = parasitics_->pin(n);
+    if (fres && pin) {
+      if (network_->isLoad(pin)) {
+        debugPrint(debug_, "parasitic_reduce", 2, " Load {} elmore={:.3g}",
+                   network_->pathName(pin),
+                   el);
+        parasitics_->setElmore(pi_elmore, pin, el);
       }
     }
+    visit(n);
+    auto res_it = resistor_map_.find(n);
+    const ResistorSeq *res_seq =
+      (res_it != resistor_map_.end()) ? &res_it->second : nullptr;
+    return ElmoreFrame{n, fres, el, res_seq, 0};
+  };
+
+  std::vector<ElmoreFrame> stack;
+  stack.reserve(std::min<size_t>(resistor_map_.size() + 1, 64));
+  stack.push_back(makeFrame(node, from_res, elmore));
+
+  while (!stack.empty()) {
+    ElmoreFrame &frame = stack.back();
+    bool pushed = false;
+    if (frame.resistors != nullptr) {
+      const size_t nres = frame.resistors->size();
+      while (frame.next_idx < nres) {
+        ParasiticResistor *resistor = (*frame.resistors)[frame.next_idx++];
+        ParasiticNode *onode = parasitics_->otherNode(resistor, frame.node);
+        if (resistor != frame.from_res
+            && !isVisited(onode)
+            && !isLoopResistor(resistor)) {
+          float r = parasitics_->value(resistor);
+          double onode_elmore = frame.elmore + r * downstreamCap(onode);
+          stack.push_back(makeFrame(onode, resistor, onode_elmore));
+          pushed = true;
+          break;
+        }
+      }
+    }
+    if (!pushed) {
+      leave(frame.node);
+      stack.pop_back();
+    }
   }
-  leave(node);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -624,40 +716,80 @@ ReduceToPiPoleResidue2::findBranchCurrents(const Pin *drvr_pin,
                                            ParasiticResistor *from_res,
                                            int moment_index)
 {
-  visit(node);
-  double branch_i = 0.0;
-  double coupling_cap = 0.0;
-  auto res_it = resistor_map_.find(node);
-  if (res_it != resistor_map_.end()) {
-    for (ParasiticResistor *resistor : res_it->second) {
-      ParasiticNode *onode = parasitics_->otherNode(resistor, node);
-      // One commercial extractor creates resistors with identical from/to nodes.
-      if (onode != node
-          && resistor != from_res
-          && !isVisited(onode)
-          && !isLoopResistor(resistor)) {
-        branch_i += findBranchCurrents(drvr_pin, onode, resistor, moment_index);
+  (void)drvr_pin;
+  using ResistorSeq = ParasiticNodeResistorMap::mapped_type;
+  struct CurrentFrame
+  {
+    ParasiticNode *node;
+    ParasiticResistor *from_res;
+    const ResistorSeq *resistors;
+    size_t next_idx;
+    double branch_i;
+  };
+
+  auto makeFrame = [&](ParasiticNode *n,
+                       ParasiticResistor *fres) -> CurrentFrame {
+    visit(n);
+    auto res_it = resistor_map_.find(n);
+    const ResistorSeq *res_seq =
+      (res_it != resistor_map_.end()) ? &res_it->second : nullptr;
+    return CurrentFrame{n, fres, res_seq, 0, 0.0};
+  };
+
+  std::vector<CurrentFrame> stack;
+  stack.reserve(std::min<size_t>(resistor_map_.size() + 1, 64));
+  stack.push_back(makeFrame(node, from_res));
+
+  double result = 0.0;
+  while (!stack.empty()) {
+    CurrentFrame &frame = stack.back();
+    bool pushed = false;
+    if (frame.resistors != nullptr) {
+      const size_t nres = frame.resistors->size();
+      while (frame.next_idx < nres) {
+        ParasiticResistor *resistor = (*frame.resistors)[frame.next_idx++];
+        ParasiticNode *onode = parasitics_->otherNode(resistor, frame.node);
+        // Skip self-loop resistors with identical from/to nodes.
+        if (onode != frame.node
+            && resistor != frame.from_res
+            && !isVisited(onode)
+            && !isLoopResistor(resistor)) {
+          stack.push_back(makeFrame(onode, resistor));
+          pushed = true;
+          break;
+        }
       }
     }
-  }
-  if (!capacitor_map_.empty()) {
-    auto cap_it = capacitor_map_.find(node);
-    if (cap_it != capacitor_map_.end()) {
-      for (ParasiticCapacitor *capacitor : cap_it->second)
-        coupling_cap += parasitics_->value(capacitor);
-    }
-  }
+    if (pushed)
+      continue;
 
-  double cap = parasitics_->nodeGndCap(node)
-    + coupling_cap * coupling_cap_multiplier_
-    + pinCapacitance(node);
-  branch_i += cap * moment(node, moment_index - 1);
-  leave(node);
-  if (from_res) {
-    setCurrent(from_res, branch_i);
-    debugPrint(debug_, "parasitic_reduce", 3, " res i={:.3g}", branch_i);
+    CurrentFrame finished = stack.back();
+    stack.pop_back();
+    double coupling_cap = 0.0;
+    if (!capacitor_map_.empty()) {
+      auto cap_it = capacitor_map_.find(finished.node);
+      if (cap_it != capacitor_map_.end()) {
+        for (ParasiticCapacitor *capacitor : cap_it->second)
+          coupling_cap += parasitics_->value(capacitor);
+      }
+    }
+
+    double cap = parasitics_->nodeGndCap(finished.node)
+      + coupling_cap * coupling_cap_multiplier_
+      + pinCapacitance(finished.node);
+    finished.branch_i += cap * moment(finished.node, moment_index - 1);
+    leave(finished.node);
+    if (finished.from_res) {
+      setCurrent(finished.from_res, finished.branch_i);
+      debugPrint(debug_, "parasitic_reduce", 3, " res i={:.3g}", finished.branch_i);
+    }
+
+    if (stack.empty())
+      result = finished.branch_i;
+    else
+      stack.back().branch_i += finished.branch_i;
   }
-  return branch_i;
+  return result;
 }
 
 void
@@ -667,29 +799,63 @@ ReduceToPiPoleResidue2::findMoments(const Pin *drvr_pin,
                                     ParasiticResistor *from_res,
                                     int moment_index)
 {
-  visit(node);
-  auto res_it = resistor_map_.find(node);
-  if (res_it != resistor_map_.end()) {
-    for (ParasiticResistor *resistor : res_it->second) {
-      ParasiticNode *onode = parasitics_->otherNode(resistor, node);
-      // One commercial extractor creates resistors with identical from/to nodes.
-      if (onode != node
-          && resistor != from_res
-          && !isVisited(onode)
-          && !isLoopResistor(resistor)) {
-        double r = parasitics_->value(resistor);
-        double r_volt = r * current(resistor);
-        double onode_volt = from_volt - r_volt;
-        setMoment(onode, onode_volt, moment_index);
-        debugPrint(debug_, "parasitic_reduce", 3, " moment {} {} {:.3g}",
-                   parasitics_->name(onode),
-                   moment_index,
-                   onode_volt);
-        findMoments(drvr_pin, onode, onode_volt, resistor, moment_index);
+  (void)drvr_pin;
+  using ResistorSeq = ParasiticNodeResistorMap::mapped_type;
+  struct MomentFrame
+  {
+    ParasiticNode *node;
+    double from_volt;
+    ParasiticResistor *from_res;
+    const ResistorSeq *resistors;
+    size_t next_idx;
+  };
+
+  auto makeFrame = [&](ParasiticNode *n,
+                       double volt,
+                       ParasiticResistor *fres) -> MomentFrame {
+    visit(n);
+    auto res_it = resistor_map_.find(n);
+    const ResistorSeq *res_seq =
+      (res_it != resistor_map_.end()) ? &res_it->second : nullptr;
+    return MomentFrame{n, volt, fres, res_seq, 0};
+  };
+
+  std::vector<MomentFrame> stack;
+  stack.reserve(std::min<size_t>(resistor_map_.size() + 1, 64));
+  stack.push_back(makeFrame(node, from_volt, from_res));
+
+  while (!stack.empty()) {
+    MomentFrame &frame = stack.back();
+    bool pushed = false;
+    if (frame.resistors != nullptr) {
+      const size_t nres = frame.resistors->size();
+      while (frame.next_idx < nres) {
+        ParasiticResistor *resistor = (*frame.resistors)[frame.next_idx++];
+        ParasiticNode *onode = parasitics_->otherNode(resistor, frame.node);
+        // Skip self-loop resistors with identical from/to nodes.
+        if (onode != frame.node
+            && resistor != frame.from_res
+            && !isVisited(onode)
+            && !isLoopResistor(resistor)) {
+          double r = parasitics_->value(resistor);
+          double r_volt = r * current(resistor);
+          double onode_volt = frame.from_volt - r_volt;
+          setMoment(onode, onode_volt, moment_index);
+          debugPrint(debug_, "parasitic_reduce", 3, " moment {} {} {:.3g}",
+                     parasitics_->name(onode),
+                     moment_index,
+                     onode_volt);
+          stack.push_back(makeFrame(onode, onode_volt, resistor));
+          pushed = true;
+          break;
+        }
       }
     }
+    if (!pushed) {
+      leave(frame.node);
+      stack.pop_back();
+    }
   }
-  leave(node);
 }
 
 double
