@@ -1592,4 +1592,70 @@ TEST_F(IncrementalTimingTest, DriveResistanceAffectsTiming) {
   EXPECT_GE(fast_slack, after_slack);
 }
 
+////////////////////////////////////////////////////////////////
+// Test 37: Incremental relevelization on a 45,000-buffer series
+// chain (90,000 vertices) must complete without stack overflow
+// under the default 8 MB stack limit and assign strictly
+// increasing vertex levels.
+////////////////////////////////////////////////////////////////
+
+TEST_F(IncrementalTimingTest, RelevelizeDeepChain45kNoStackOverflow) {
+  Network *network = sta_->cmdNetwork();
+  Instance *top = network->topInstance();
+  Graph *graph = sta_->graph();
+  ASSERT_NE(graph, nullptr);
+
+  Instance *reg1 = network->findChild(top, "reg1");
+  ASSERT_NE(reg1, nullptr);
+  Pin *reg1_d = network->findPin(reg1, "D");
+  ASSERT_NE(reg1_d, nullptr);
+  Net *n2 = network->findNet(top, "n2");
+  ASSERT_NE(n2, nullptr);
+
+  LibertyCell *buf_x1 = network->findLibertyCell("BUF_X1");
+  ASSERT_NE(buf_x1, nullptr);
+  LibertyPort *buf_a = buf_x1->findLibertyPort("A");
+  LibertyPort *buf_z = buf_x1->findLibertyPort("Z");
+  ASSERT_NE(buf_a, nullptr);
+  ASSERT_NE(buf_z, nullptr);
+
+  LibertyCell *dff_cell = network->findLibertyCell("DFF_X1");
+  ASSERT_NE(dff_cell, nullptr);
+  LibertyPort *dff_d = dff_cell->findLibertyPort("D");
+  ASSERT_NE(dff_d, nullptr);
+
+  constexpr int kChainLen = 45000;
+  sta_->disconnectPin(reg1_d);
+
+  Net *cur_net = n2;
+  Instance *last_buf = nullptr;
+  for (int i = 0; i < kChainLen; ++i) {
+    std::string bname = "deep_lvl_buf_" + std::to_string(i);
+    std::string nname = "deep_lvl_net_" + std::to_string(i);
+    Instance *buf = sta_->makeInstance(bname.c_str(), buf_x1, top);
+    ASSERT_NE(buf, nullptr);
+    Net *next_net = sta_->makeNet(nname.c_str(), top);
+    ASSERT_NE(next_net, nullptr);
+    sta_->connectPin(buf, buf_a, cur_net);
+    sta_->connectPin(buf, buf_z, next_net);
+    cur_net = next_net;
+    last_buf = buf;
+  }
+  sta_->connectPin(reg1, dff_d, cur_net);
+
+  // Triggers incremental Levelize::relevelize() -> iterative Levelize::visit().
+  sta_->ensureLevelized();
+
+  Vertex *first_a_v = graph->pinLoadVertex(
+      network->findPin(network->findChild(top, "deep_lvl_buf_0"), "A"));
+  Vertex *last_z_v = graph->pinDrvrVertex(network->findPin(last_buf, "Z"));
+  Vertex *reg1_d_v = graph->pinLoadVertex(network->findPin(reg1, "D"));
+  ASSERT_NE(first_a_v, nullptr);
+  ASSERT_NE(last_z_v, nullptr);
+  ASSERT_NE(reg1_d_v, nullptr);
+
+  EXPECT_GE(last_z_v->level(), first_a_v->level() + 2 * kChainLen - 1);
+  EXPECT_GT(reg1_d_v->level(), last_z_v->level());
+}
+
 } // namespace sta

@@ -615,49 +615,75 @@ Levelize::visit(Vertex *vertex,
                 VertexSet &path_vertices,
                 EdgeSeq &path)
 {
-  Pin *from_pin = vertex->pin();
-  setLevelIncr(vertex, level);
-  path_vertices.insert(vertex);
-  if (from)
-    path.push_back(from);
+  // Iterative heap-stack DFS preserving exact traversal, loop-breaking, latch-edge,
+  // and bidirect-driver levelization semantics without risking C++ call-stack overflow
+  // on deep incremental relevelization paths.
+  struct VisitFrame {
+    Vertex *vertex;
+    Edge *from;
+    Level level;
+    VertexOutEdgeIterator edge_iter;
+    bool bidirect_checked;
+  };
 
-  VertexOutEdgeIterator edge_iter(vertex, graph_);
-  while (edge_iter.hasNext()) {
-    Edge *edge = edge_iter.next();
-    Vertex *to_vertex = edge->to(graph_);
-    if (searchThru(edge)) {
-      if (path_vertices.contains(to_vertex))
-        // Back edges form feedback loops.
-        recordLoop(edge, path);
-      else if (to_vertex->level() <= level)
-        visit(to_vertex, edge, level + level_space, level_space, path_vertices,
-              path);
+  std::vector<VisitFrame> stack;
+  auto pushFrame = [&](Vertex *v, Edge *from_edge, Level lvl) {
+    setLevelIncr(v, lvl);
+    path_vertices.insert(v);
+    if (from_edge)
+      path.push_back(from_edge);
+    stack.push_back(VisitFrame{v, from_edge, lvl, VertexOutEdgeIterator(v, graph_), false});
+  };
+
+  pushFrame(vertex, from, level);
+  while (!stack.empty()) {
+    VisitFrame &frame = stack.back();
+    Vertex *cur_vertex = frame.vertex;
+    const Level cur_level = frame.level;
+    if (frame.edge_iter.hasNext()) {
+      Edge *edge = frame.edge_iter.next();
+      Vertex *to_vertex = edge->to(graph_);
+      const TimingRole *role = edge->role();
+      if (role->isLatchDtoQ())
+        latch_d_to_q_edges_.insert(edge);
+      if (role->isLatchEnToQ()) {
+        VertexInEdgeIterator edge_iter2(to_vertex, graph_);
+        while (edge_iter2.hasNext()) {
+          Edge *edge2 = edge_iter2.next();
+          if (edge2->role()->isLatchDtoQ())
+            latch_d_to_q_edges_.insert(edge2);
+        }
+      }
+      if (searchThru(edge)) {
+        if (path_vertices.contains(to_vertex))
+          // Back edges form feedback loops.
+          recordLoop(edge, path);
+        else if (to_vertex->level() <= cur_level)
+          pushFrame(to_vertex, edge, cur_level + level_space);
+      }
+      continue;
     }
 
-    const TimingRole *role = edge->role();
-    if (role->isLatchDtoQ())
-      latch_d_to_q_edges_.insert(edge);
-    if (role->isLatchEnToQ()) {
-      VertexInEdgeIterator edge_iter2(to_vertex, graph_);
-      while (edge_iter2.hasNext()) {
-        Edge *edge2 = edge_iter2.next();
-        if (edge2->role()->isLatchDtoQ())
-          latch_d_to_q_edges_.insert(edge2);
+    // Levelize bidirect driver as if it was a fanout of the bidirect load.
+    if (!frame.bidirect_checked) {
+      frame.bidirect_checked = true;
+      Pin *from_pin = cur_vertex->pin();
+      if (graph_delay_calc_->bidirectDrvrSlewFromLoad(from_pin)
+          && !cur_vertex->isBidirectDriver()) {
+        Vertex *to_vertex = graph_->pinDrvrVertex(from_pin);
+        if (to_vertex->level() <= cur_level) {
+          pushFrame(to_vertex, nullptr, cur_level + level_space);
+          continue;
+        }
       }
     }
-  }
 
-  // Levelize bidirect driver as if it was a fanout of the bidirect load.
-  if (graph_delay_calc_->bidirectDrvrSlewFromLoad(from_pin)
-      && !vertex->isBidirectDriver()) {
-    Vertex *to_vertex = graph_->pinDrvrVertex(from_pin);
-    if (to_vertex->level() <= level)
-      visit(to_vertex, nullptr, level + level_space, level_space, path_vertices,
-            path);
+    Edge *pop_from = frame.from;
+    path_vertices.erase(cur_vertex);
+    if (pop_from)
+      path.pop_back();
+    stack.pop_back();
   }
-  path_vertices.erase(vertex);
-  if (from)
-    path.pop_back();
 }
 
 bool
